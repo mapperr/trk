@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version="0.9.0"
+version="0.9.1"
 trkfile="${TRK_FILE:-$HOME/.trkfile}"
 trk_workday_hours="${TRK_WORKDAY_HOURS:-8}"
 editor="${VISUAL:-${EDITOR:-vi}}"
@@ -34,7 +34,7 @@ usage() {
     $scriptname l [--stdin] [--grep|--date] [filter]
         lists records, optionally filtered by a grep pattern or date expression
     $scriptname r [--stdin] [--grep|--date] [filter]
-        reports total time, chargeability, tags and incomplete workdays
+        reports total time, chargeability, tags, maps and incomplete workdays
         input defaults to TRK_FILE; a real pipe/redirection is detected automatically
     $scriptname check [--stdin]
         validates records, tags and meta-tag mappings
@@ -627,6 +627,7 @@ _meta_stream() {
             for (i = 3; i <= count; i++) {
                 token = part[i]
                 if (valid_meta(token)) {
+                    if (mode == "report") output = output " " token
                     map_count_local = split(maps[token], mapped, " ")
                     for (map_index = 1; map_index <= map_count_local; map_index++) {
                         tag = mapped[map_index]
@@ -663,7 +664,8 @@ _meta_stream() {
         }
         {
             processed = process_record($0, NR)
-            if (mode == "expand" || mode == "materialize") print processed
+            if (mode == "expand" || mode == "report" || mode == "materialize")
+                print processed
         }
         END { exit failed }
     '
@@ -798,6 +800,7 @@ _validate_grep_pattern() {
 }
 
 _prepare_query() {
+    query_meta_mode=$1
     _assert_query_source
     query_pattern=
     if [ -n "$query_filter" ]; then
@@ -808,7 +811,7 @@ _prepare_query() {
 
     query_tmp=$(mktemp "${TMPDIR:-/tmp}/trk-query.XXXXXX") ||
         _err "cannot create temporary query file"
-    if ! _read_query_source | _meta_stream expand >"$query_tmp"; then
+    if ! _read_query_source | _meta_stream "$query_meta_mode" >"$query_tmp"; then
         rm -f "$query_tmp"
         query_tmp=
         return 1
@@ -837,16 +840,17 @@ _finish_query() {
 
 _process_query() {
     query_handler=$1
-    shift
+    query_meta_mode=$2
+    shift 2
     _parse_query "$@"
-    _prepare_query || return 1
+    _prepare_query "$query_meta_mode" || return 1
     "$query_handler" <"$query_tmp"
     query_status=$?
     _finish_query
     return "$query_status"
 }
 
-list_records() { _process_query cat "$@"; }
+list_records() { _process_query cat expand "$@"; }
 
 _report_records() {
     awk -v workday="$trk_workday_hours" \
@@ -912,10 +916,14 @@ _report_records() {
             day_totals[$1] += value
             valid++
             for (seen_tag in seen) delete seen[seen_tag]
+            for (seen_map in seen_meta) delete seen_meta[seen_map]
             for (field = 3; field <= NF; field++) {
                 if (valid_tag($field) && !($field in seen)) {
                     totals[$field] += value
                     seen[$field] = 1
+                } else if (valid_meta($field) && !($field in seen_meta)) {
+                    meta_totals[$field] += value
+                    seen_meta[$field] = 1
                 }
             }
         }
@@ -931,6 +939,14 @@ _report_records() {
                 tag_count++
             }
             if (tag_count) close(sort_command)
+
+            map_count = 0
+            for (meta in meta_totals) map_count++
+            if (tag_count && map_count) print ""
+            for (meta in meta_totals)
+                print "map: " meta " " format_hours(meta_totals[meta]) | sort_command
+            if (map_count) close(sort_command)
+
             print ""
             workday_seconds = round_seconds(workday)
             incomplete_count = 0
@@ -958,7 +974,7 @@ _report_records() {
 }
 
 report_records() {
-    _process_query _report_records "$@"
+    _process_query _report_records report "$@"
 }
 
 _check_stream() {
