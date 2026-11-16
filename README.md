@@ -152,6 +152,20 @@ trk status
 Timers crossing midnight are split into one record per calendar day. A timer
 shorter than one minute is discarded.
 
+When stopped or switched, each timer record is rounded up to a multiple of
+`TRK_TIMER_ROUND_HOURS`, which defaults to `0.25` hours (15 minutes). For example,
+16 minutes becomes `0.5` hours; exactly 15 minutes stays `0.25`. Each daily
+record of a timer crossing midnight is rounded separately.
+
+Set a different positive decimal increment in hours with:
+
+```sh
+export TRK_TIMER_ROUND_HOURS=0.5
+```
+
+The increment is read when the timer is stopped. Existing records, manually
+added hours and the elapsed time shown by `status` are unchanged.
+
 `trk tt [minutes]` runs a foreground notification loop. It requires
 `notify-send`; the default interval is five minutes.
 
@@ -271,6 +285,7 @@ Run `trk help` for the authoritative command synopsis.
 | `TRK_FILE` | Record file | `$HOME/.trkfile` |
 | `TRK_TAGS` | Tags or meta-tags added to new records | empty |
 | `TRK_WORKDAY_HOURS` | Workday length and friendly `d` unit | `8` |
+| `TRK_TIMER_ROUND_HOURS` | Round each timer record up to this positive increment in hours | `0.25` |
 | `TRK_UNFRIENDLY` | Use decimal hours when non-empty | empty |
 | `TRK_DEBUG` | Print query diagnostics when non-empty | empty |
 | `VISUAL`, `EDITOR` | Editor selection | `vi` |

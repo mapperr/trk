@@ -3,6 +3,7 @@
 version="0.9.1"
 trkfile="${TRK_FILE:-$HOME/.trkfile}"
 trk_workday_hours="${TRK_WORKDAY_HOURS:-8}"
+trk_timer_round_hours="${TRK_TIMER_ROUND_HOURS:-0.25}"
 editor="${VISUAL:-${EDITOR:-vi}}"
 trk_timer_file="$trkfile.timer"
 scriptname=${0##*/}
@@ -94,6 +95,12 @@ Workday audit:
     TRK_WORKDAY_HOURS. The delta is negative for missing time and positive for
     excess time. Comparisons are rounded to the nearest second.
 
+Timers:
+    Timer records are rounded up to a multiple of TRK_TIMER_ROUND_HOURS
+    (default: 0.25 hours, or 15 minutes) when stopped or switched.
+    Timers crossing midnight are split and each daily record is rounded up.
+    Timers shorter than one minute are discarded.
+
 Examples:
     $scriptname a today 2.5 '+billable +client:acme implementation'
     $scriptname l 'this week'
@@ -108,6 +115,7 @@ Environment:
     TRK_DEBUG          enable diagnostic messages [current: ${TRK_DEBUG:-unset}]
     TRK_FILE           record file [current: $trkfile]
     TRK_WORKDAY_HOURS  hours represented by one friendly-format day [current: $trk_workday_hours]
+    TRK_TIMER_ROUND_HOURS  positive rounding increment in hours [current: $trk_timer_round_hours]
     TRK_UNFRIENDLY     output report times as decimal hours with two decimals
     TRK_TAGS           tags or meta-tags prepended to new records and timers
     VISUAL, EDITOR     editor command [current: $editor]"
@@ -287,11 +295,26 @@ _friendly_seconds() {
 }
 
 _hours_from_seconds() {
-    awk -v seconds="$1" '
+    awk -v seconds="$1" -v increment="${2:-0}" '
         BEGIN {
-            value = sprintf("%.4f", seconds / 3600)
-            sub(/0+$/, "", value)
-            sub(/[.]$/, "", value)
+            hours = seconds / 3600
+            precision = 4
+            if (increment > 0) {
+                precision = index(increment, ".")
+                precision = precision ? length(increment) - precision : 0
+                scale = 10 ^ precision
+                # Work in whole decimal units so exact multiples stay exact.
+                step = int(increment * scale + 0.5)
+                units = seconds * scale / 3600
+                steps = int(units / step)
+                if (steps * step < units) steps++
+                hours = steps * step / scale
+            }
+            value = sprintf("%.*f", precision, hours)
+            if (index(value, ".")) {
+                sub(/0+$/, "", value)
+                sub(/[.]$/, "", value)
+            }
             print value
         }'
 }
@@ -362,6 +385,8 @@ _stop_timer() {
     _is_timer_active || _err "there is no active timer"
     _read_timer || _err "timer file is malformed: [$trk_timer_file]"
     _validate_meta_description "$timer_description"
+    _validate_positive_number "$trk_timer_round_hours" ||
+        _err "TRK_TIMER_ROUND_HOURS must be greater than zero: [$trk_timer_round_hours]"
 
     timer_stop=$(date '+%s')
     timer_total_seconds=$((timer_stop - timer_start))
@@ -389,7 +414,7 @@ _stop_timer() {
         segment_stop=$timer_stop
         [ "$next_midnight" -lt "$segment_stop" ] && segment_stop=$next_midnight
         segment_seconds=$((segment_stop - segment_start))
-        segment_hours=$(_hours_from_seconds "$segment_seconds")
+        segment_hours=$(_hours_from_seconds "$segment_seconds" "$trk_timer_round_hours")
         segment_record="$segment_day $segment_hours $timer_description"
         if [ -z "$timer_records" ]; then
             timer_records=$segment_record
@@ -418,6 +443,7 @@ start_stop_timer() {
         [ "$#" -gt 0 ] || _err "there is no active timer; add a description to start one"
         _start_timer "$@"
     fi
+    return 0
 }
 
 timer_status() {
