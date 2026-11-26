@@ -5,8 +5,8 @@ required_trk_version="0.6.0"
 dependencies="curl jq trk"
 
 harvest_api="https://api.harvestapp.com/v2"
-harvest_trk_task_tag="#hid"
-harvest_trk_project_tag="#hpid"
+harvest_trk_task_tag="+hid"
+harvest_trk_project_tag="+hpid"
 
 trkfile="${TRK_FILE:-$HOME/.trkfile}"
 cache_dir="${TRK_HARVEST_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/trk-harvest}"
@@ -28,6 +28,16 @@ LC_NUMERIC=C
 export LC_NUMERIC
 
 work_directory=
+reported_operation=
+diagnostic_level=error
+fatal_errors=0
+records_skipped=0
+discovery_errors=0
+deferred_changes=0
+skipped_local=
+skipped_remote=
+sync_add_failed=0
+sync_delete_failed=0
 assume_yes=0
 
 usage() {
@@ -65,7 +75,7 @@ helpmsg() {
     harvest 'notes' field is the description without tags, with whitespace
     squeezed to single spaces.
 
-    2026-08-31 1.5 #billable #client:acme $harvest_trk_task_tag:25875920 fix the importer
+    2026-08-31 1.5 +billable +client:acme $harvest_trk_task_tag:25875920 fix the importer
         -> spent_date 2026-08-31, hours 1.50, task 25875920, notes 'fix the importer'
 
 Hours:
@@ -108,7 +118,8 @@ Environment:
 }
 
 _err() {
-    printf '%s: error: %s\n' "$scriptname" "$1" >&2
+    fatal_errors=1
+    printf '%s: %s: %s\n' "$scriptname" "$diagnostic_level" "$1" >&2
     exit 1
 }
 
@@ -136,16 +147,30 @@ _check_dependencies() {
     done
 }
 
-_cleanup() {
-    [ -n "$work_directory" ] && rm -rf "$work_directory"
-    return 0
+_finish() {
+    if [ -n "$reported_operation" ]; then
+        if [ -f "$skipped_local" ] && [ -f "$skipped_remote" ]; then
+            records_skipped=$(awk 'END { print NR + 0 }' "$skipped_local" "$skipped_remote")
+        fi
+        error_count=$((fatal_errors + records_skipped + discovery_errors + sync_add_failed + sync_delete_failed))
+        if [ "$1" -ne 0 ] && [ "$error_count" -eq 0 ]; then
+            _warn "$reported_operation exited with status $1"
+            fatal_errors=1
+        fi
+        if [ "$1" -ne 0 ] || [ "$((error_count + deferred_changes))" -gt 0 ]; then
+            error_summary="fatal errors: $fatal_errors, skipped records: $records_skipped, discovery errors: $discovery_errors, deferred changes: $deferred_changes"
+            if [ "$reported_operation" = sync ]; then
+                error_summary="$error_summary, failed additions: $sync_add_failed, failed deletions: $sync_delete_failed"
+            fi
+            _info "$reported_operation error summary: $error_summary"
+        fi
+    fi
+    [ -z "$work_directory" ] || rm -rf "$work_directory"
 }
 
 _setup_work_directory() {
     work_directory=$(mktemp -d "${TMPDIR:-/tmp}/trk-harvest.XXXXXX") ||
         _err "cannot create a temporary directory"
-    trap '_cleanup' 0
-    trap '_cleanup; exit 130' HUP INT TERM
 }
 
 _setup_cache_directory() {
@@ -342,13 +367,16 @@ _harvest_require_env() {
 # Follows the pagination links, emitting one json document per page.
 _harvest_get_all() {
     page_url=$1
+    page_collection=$2
     while [ -n "$page_url" ]; do
         _dbg "GET $page_url"
         page_body=$(curl --config "$harvest_curl_config" "$page_url") ||
             _err "harvest request failed: [$page_url]"
-        printf '%s\n' "$page_body"
-        page_url=$(printf '%s' "$page_body" | jq -r '.links.next // empty') ||
-            _err "unexpected harvest response"
+        page_url=$(printf '%s' "$page_body" | jq -sr --arg collection "$page_collection" '
+            if length == 1 and (.[0] | type == "object" and (.[$collection] | type == "array"))
+            then .[0].links.next // "" else error("expected " + $collection + " array") end') ||
+            _err "unexpected harvest $page_collection response"
+        printf '%s\n' "$page_body" || return 1
     done
 }
 
@@ -360,9 +388,10 @@ _harvest_time_entries_tsv() {
     [ -n "$range_to" ] && entries_url="$entries_url&to=$range_to"
 
     entries_raw="$work_directory/time-entries.json"
-    _harvest_get_all "$entries_url" >"$entries_raw"
+    _harvest_get_all "$entries_url" time_entries >"$entries_raw" ||
+        _err "cannot save harvest time entries"
 
-    entries_running=$(jq -r '[.time_entries[] | select(.is_running)] | length' "$entries_raw" |
+    entries_running=$(jq -r '[.time_entries[] | objects | select(.is_running)] | length' "$entries_raw" |
         awk '{ total += $1 } END { print total + 0 }')
     [ "$entries_running" -gt 0 ] &&
         _warn "$entries_running running harvest timer(s) ignored"
@@ -371,14 +400,15 @@ _harvest_time_entries_tsv() {
     # note containing one differ from its trk record on every run.
     jq -r '
         .time_entries[]
+        | if type == "object" then . else {} end
         | select(.is_running | not)
-        | [ .spent_date,
+        | [ (.spent_date // ""),
             (.hours | tostring),
             (.id | tostring),
-            (.task.id | tostring),
-            (.project.id | tostring),
-            ((.notes // "") | gsub("[\\t\\r\\n]"; " "))
-          ] | join("\t")' "$entries_raw" >"$entries_output" ||
+            (try .task.id catch null | tostring),
+            (try .project.id catch null | tostring),
+            (.notes // "")
+          ] | map(tostring | gsub("[\\t\\r\\n]"; " ")) | join("\t")' "$entries_raw" >"$entries_output" ||
         _err "cannot parse the harvest time entries"
 }
 
@@ -400,7 +430,7 @@ _harvest_add_entry() {
         '{user_id: $user_id, project_id: $project_id, task_id: $task_id,
           spent_date: $spent_date, hours: $hours, notes: $notes}' \
         >"$add_payload" 2>/dev/null ||
-        _err "cannot build the request payload for [$add_day $add_hours $add_task_id]"
+        return 1
 
     _dbg "POST time_entries: $(cat "$add_payload")"
     printf '\n--- %s POST time_entries\n' "$(date '+%Y-%m-%dT%H:%M:%S')" >>"$logfile"
@@ -423,7 +453,7 @@ _harvest_delete_entry() {
 
 _fetch_task_assignments() {
     _setup_cache_directory
-    _harvest_get_all "$harvest_api/users/me/project_assignments?per_page=100" \
+    _harvest_get_all "$harvest_api/users/me/project_assignments?per_page=100" project_assignments \
         >"$project_assignments_cache" ||
         _err "cannot fetch the project assignments"
 
@@ -440,10 +470,11 @@ _fetch_task_assignments() {
             (.task.name // "")
           ]
         | map(gsub("[\\t\\r\\n]"; " ") | gsub($separator; " "))
-        | join($separator)' "$project_assignments_cache" |
-        LC_ALL=C sort -t "$task_assignment_separator" -k4,4 -k5,5 -k6,6 \
-            >"$task_assignments_cache.new" ||
+        | join($separator)' "$project_assignments_cache" >"$work_directory/assignments.txt" ||
         _err "cannot parse the project assignments"
+    LC_ALL=C sort -t "$task_assignment_separator" -k4,4 -k5,5 -k6,6 \
+        "$work_directory/assignments.txt" >"$task_assignments_cache.new" ||
+        _err "cannot sort the project assignments"
     mv "$task_assignments_cache.new" "$task_assignments_cache" ||
         _err "cannot update the task assignment cache"
 }
@@ -469,8 +500,9 @@ print_task_assignments() {
 
 # Writes: task_id TAB project_id
 _task_project_map() {
-    list_task_assignments '' |
-        awk -F"$task_assignment_separator" '
+    list_task_assignments '' >"$work_directory/task-assignments.txt" ||
+        _err "cannot read the task assignments"
+    awk -F"$task_assignment_separator" '
             {
                 task_id = $3
                 project_id = $2
@@ -480,7 +512,7 @@ _task_project_map() {
                     seen[task_id] = 1
                     print task_id "\t" project_id
                 }
-            }'
+            }' "$work_directory/task-assignments.txt"
 }
 
 # --- normalisation ---------------------------------------------------------
@@ -492,7 +524,7 @@ _task_project_map() {
 
 _normalization_awk='
     function is_tag(word) {
-        return word ~ /^#[[:alnum:]_][[:alnum:]_-]*(:[[:alnum:]_][[:alnum:]_-]*)?$/
+        return word ~ /^[+#][[:alnum:]_][[:alnum:]_-]*(:[[:alnum:]_][[:alnum:]_-]*)?$/
     }
     function clean_notes(text,   parts, count, index_, result) {
         count = split(text, parts, /[ \t]+/)
@@ -507,20 +539,38 @@ _normalization_awk='
 _trk_entries_tsv() {
     trk_entries_output=$1
     trk_entries_filter=$2
+    trk_entries_source="$work_directory/trk-records.txt"
+    trk_list_log="$work_directory/trk-list.log"
+    task_project_map="$work_directory/task-project.map"
 
     # An unreadable trk file must never look like "trk has no records", or a
     # sync would offer to wipe every harvest entry in the period.
     [ -r "$trkfile" ] || _err "cannot read the trk file: [$trkfile]"
 
-    if [ -n "$trk_entries_filter" ]; then
-        trk_entries_source=$(_trk l --grep "$trk_entries_filter")
+    if _trk_run command -v _list_sync_records >/dev/null 2>&1; then
+        _trk_run _list_sync_records "$work_directory" "$skipped_local" "$trk_entries_filter" \
+            >"$trk_entries_source" || _err "cannot list trk records"
     else
-        trk_entries_source=$(_trk l)
+        set --
+        if [ -n "$trk_entries_filter" ]; then
+            set -- --grep "$trk_entries_filter"
+        fi
+        _trk l "$@" >"$trk_entries_source" 2>"$trk_list_log"
+        trk_list_status=$?
+        cat "$trk_list_log" >&2
+        # Older trk versions return 1 for an empty selection.
+        if [ "$trk_list_status" -gt 1 ] ||
+            { [ "$trk_list_status" -eq 1 ] && grep -qv ': debug:' "$trk_list_log"; }; then
+            _err "cannot list trk records"
+        fi
+    fi
+    if ! ( _task_project_map ) >"$task_project_map"; then
+        discovery_errors=$((discovery_errors + 1))
+        : >"$task_project_map" || _err "cannot reset the task-project map"
+        _warn "task assignments unavailable; continuing with explicitly mapped projects"
     fi
 
-    printf '%s\n' "$trk_entries_source" |
-        grep -e "$harvest_trk_task_tag:" |
-        awk -v map_file="$(_task_project_map_file)" \
+    awk -v map_file="$task_project_map" -v skipped_file="$skipped_local" \
             -v task_tag="$harvest_trk_task_tag:" \
             -v project_tag="$harvest_trk_project_tag:" \
             -v program="$scriptname" \
@@ -538,45 +588,94 @@ _trk_entries_tsv() {
                 task_id = ""
                 project_id = ""
                 notes = ""
+                task_tag_seen = 0
                 for (field = 3; field <= NF; field++) {
-                    if (index($field, task_tag) == 1) {
-                        task_id = substr($field, length(task_tag) + 1)
+                    token = $field
+                    sub(/^#/, "+", token)
+                    if (token ":" == task_tag || index(token, task_tag) == 1) {
+                        task_tag_seen = 1
+                        task_id = substr(token, length(task_tag) + 1)
                         continue
                     }
-                    if (index($field, project_tag) == 1) {
-                        project_id = substr($field, length(project_tag) + 1)
+                    if (index(token, project_tag) == 1) {
+                        project_id = substr(token, length(project_tag) + 1)
                         continue
                     }
                     if (is_tag($field)) continue
                     notes = (notes == "" ? $field : notes " " $field)
                 }
+                if (!task_tag_seen) next
                 if (task_id !~ /^[0-9]+$/) {
                     printf "%s: warn: skipped, invalid task id: %s\n", program, $0 > "/dev/stderr"
+                    print day >> skipped_file
                     next
                 }
                 if (project_id == "") project_id = project_of_task[task_id]
                 if (project_id !~ /^[0-9]+$/) {
                     printf "%s: warn: skipped, no project for task %s: %s\n", program, task_id, $0 > "/dev/stderr"
+                    print day >> skipped_file
                     next
                 }
                 printf "%s\t%.2f\t%s\t%s\t%s\n", day, hours, task_id, project_id, notes
-            }' >"$trk_entries_output"
-}
-
-_task_project_map_file() {
-    if [ ! -s "$work_directory/task-project.map" ]; then
-        _task_project_map >"$work_directory/task-project.map"
-    fi
-    printf '%s\n' "$work_directory/task-project.map"
+            }' "$trk_entries_source" >"$trk_entries_output" ||
+        _err "cannot normalise the trk records"
 }
 
 _harvest_entries_key_tsv() {
     key_input=$1
     key_output=$2
-    awk -F'\t' -v OFS='\t' "$_normalization_awk"'
+    awk -F'\t' -v OFS='\t' -v skipped="$skipped_remote" -v program="$scriptname" "$_normalization_awk"'
+        function valid_day(value) { return value ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ }
+        function valid_id(value) { return value ~ /^[0-9]+$/ }
         {
+            if (NF != 6 || !valid_day($1) || $2 !~ /^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ ||
+                !valid_id($3) || !valid_id($4) || !valid_id($5)) {
+                printf "%s: warn: malformed Harvest entry: %s\n", program, $0 > "/dev/stderr"
+                day = valid_day($1) ? $1 : "*"
+                if (valid_id($4) && valid_id($5)) print day, $4, $5 >> skipped
+                else print day >> skipped
+                next
+            }
             printf "%s\t%.2f\t%s\t%s\t%s\t%s\n", $1, $2, $4, $5, clean_notes($6), $3
         }' "$key_input" >"$key_output"
+}
+
+_prepare_plan() {
+    skipped_local="$work_directory/skipped-local.txt"
+    skipped_remote="$work_directory/skipped-remote.txt"
+    : >"$skipped_local" && : >"$skipped_remote" || _err "cannot initialise the skipped record files"
+}
+
+_plan_has_errors() {
+    [ -s "$skipped_local" ] || [ -s "$skipped_remote" ] || [ "$discovery_errors" -gt 0 ]
+}
+
+# Missing local entries can make deletions unsafe. Missing remote entries can
+# also make additions duplicates. Limit deferrals to the identifiable scope.
+_filter_plan() {
+    deferred_count="$work_directory/deferred.count"
+    awk -F"$tab" -v local_skips="$skipped_local" -v remote_skips="$skipped_remote" \
+        -v deferred="$deferred_count" '
+        function load(path, keys,   line, status) {
+            while ((status = (getline line < path)) > 0) keys[line] = 1
+            close(path)
+            if (status < 0) exit 1
+        }
+        BEGIN { load(local_skips, local); load(remote_skips, remote) }
+        {
+            scope = $2 FS $4 FS $5
+            destination = "*" FS $4 FS $5
+            if ($1 != "=" && ("*" in remote || $2 in remote || scope in remote || destination in remote) ||
+                $1 == "-" && ("*" in local || $2 in local || scope in local)) {
+                count++
+                next
+            }
+            print
+        }
+        END { print count + 0 > deferred }' "$1" >"$2" ||
+        _err "cannot filter changes affected by skipped records"
+    deferred_changes=$(cat "$deferred_count") || _err "cannot read the deferred change count"
+    [ "$deferred_changes" -eq 0 ] || _warn "$deferred_changes planned change(s) deferred due to incomplete data"
 }
 
 # --- plan ------------------------------------------------------------------
@@ -586,24 +685,26 @@ _harvest_entries_key_tsv() {
 
 _build_plan() {
     plan_output=$1
+    _prepare_plan
 
     _dbg "reading trk records"
     trk_selected="$work_directory/trk-selected.tsv"
     trk_scope="$work_directory/trk-scope.tsv"
     _trk_entries_tsv "$trk_selected" "$filter_pattern"
     if [ "$filter_selects_period" -eq 1 ]; then
-        cp "$trk_selected" "$trk_scope"
+        cp "$trk_selected" "$trk_scope" || _err "cannot prepare trk records for comparison"
     else
         # A grep filter picks records, not a period: deciding what to delete
         # would need the records it does not select, so deletions are skipped.
-        : >"$trk_scope"
+        : >"$trk_scope" || _err "cannot prepare trk records for comparison"
     fi
 
     _dbg "reading harvest entries"
     harvest_raw="$work_directory/harvest-raw.tsv"
     harvest_keyed="$work_directory/harvest-keyed.tsv"
     _harvest_time_entries_tsv "$harvest_raw"
-    _harvest_entries_key_tsv "$harvest_raw" "$harvest_keyed"
+    _harvest_entries_key_tsv "$harvest_raw" "$harvest_keyed" ||
+        _err "cannot normalise the harvest time entries"
 
     _dbg "matching $(wc -l <"$trk_selected") trk record(s) against $(wc -l <"$harvest_keyed") harvest entry/entries"
 
@@ -627,7 +728,7 @@ _build_plan() {
                 } else {
                     print "+", $1, $2, $3, $4, "-", $5
                 }
-            }' "$trk_selected"
+            }' "$trk_selected" || _err "cannot compare trk records"
 
         if [ "$filter_selects_period" -eq 1 ]; then
             awk -F'\t' -v OFS='\t' -v reference="$trk_scope" '
@@ -643,12 +744,15 @@ _build_plan() {
                         next
                     }
                     print "-", $1, $2, $3, $4, $6, $5
-                }' "$harvest_keyed"
+                }' "$harvest_keyed" || _err "cannot compare harvest entries"
         fi
-    } | LC_ALL=C sort -t "$tab" -k2,2 -k1,1 -k3,3 >"$plan_output"
+    } >"$work_directory/unsorted-plan.tsv" || _err "cannot write the plan"
+    _filter_plan "$work_directory/unsorted-plan.tsv" "$work_directory/filtered-plan.tsv"
+    LC_ALL=C sort -t "$tab" -k2,2 -k1,1 -k3,3 "$work_directory/filtered-plan.tsv" >"$plan_output" ||
+        _err "cannot sort the plan"
 
     if [ "$filter_selects_period" -eq 1 ]; then
-        [ -s "$trk_scope" ] || [ ! -s "$harvest_keyed" ] ||
+        [ -s "$trk_scope" ] || [ ! -s "$harvest_keyed" ] || _plan_has_errors ||
             _warn "no trk record matches this filter: every harvest entry in the period is up for deletion"
     else
         _warn "grep filter: only additions are computed, deletions are skipped"
@@ -656,7 +760,8 @@ _build_plan() {
 }
 
 _print_plan() {
-    awk -F'\t' '
+    awk -F'\t' -v selection="${2:-all}" '
+        (selection == "matched" && $1 != "=") || (selection == "pending" && $1 == "=") { next }
         {
             symbol = $1
             if (symbol == "=") symbol = "\342\234\223"
@@ -664,7 +769,7 @@ _print_plan() {
             if ($6 != "-") line = line " eid:" $6
             if ($7 != "") line = line " " $7
             print line
-        }' "$1"
+        }' "$1" || _err "cannot print the plan"
 }
 
 plan() {
@@ -676,9 +781,10 @@ plan() {
     _build_plan "$plan_file"
 
     _info "plan:"
-    _print_plan "$plan_file" | grep -e '^✓' || :
+    _print_plan "$plan_file" matched
     printf '\n'
-    _print_plan "$plan_file" | grep -v -e '^✓' || :
+    _print_plan "$plan_file" pending
+    ! _plan_has_errors
 }
 
 sync() {
@@ -691,54 +797,65 @@ sync() {
     _build_plan "$plan_file"
 
     pending_file="$work_directory/pending.tsv"
-    grep -v -e "^=$tab" "$plan_file" >"$pending_file" || :
+    awk -F"$tab" '$1 != "="' "$plan_file" >"$pending_file" ||
+        _err "cannot select pending changes"
     if [ ! -s "$pending_file" ]; then
         _info "nothing to sync"
-        return 0
+        ! _plan_has_errors
+        return
     fi
 
     _print_plan "$pending_file"
     printf '\n'
 
-    deletion_count=$(grep -c -e "^-$tab" "$pending_file" || :)
+    deletion_count=$(awk -F"$tab" '$1 == "-" { count++ } END { print count + 0 }' "$pending_file") ||
+        _err "cannot count pending deletions"
     if [ "$deletion_count" -gt 0 ]; then
         _confirm "$deletion_count harvest entry/entries will be deleted, continue?" ||
             _err "aborted"
     fi
 
-    _info "syncing harvest..."
+    failed_additions="$work_directory/failed-additions.tsv"
+    : >"$failed_additions" || _err "cannot initialise the failed addition file"
+    _info "syncing additions..."
     sync_added=0
-    sync_deleted=0
-    sync_failed=0
     while IFS="$tab" read -r sync_op sync_day sync_hours sync_task sync_project sync_entry sync_notes; do
-        case $sync_op in
-            +)
-                if _harvest_add_entry "$sync_day" "$sync_hours" "$sync_task" \
-                    "$sync_project" "$sync_notes"; then
-                    sync_added=$((sync_added + 1))
-                    _info "added: $sync_day $sync_hours tid:$sync_task pid:$sync_project $sync_notes"
-                else
-                    sync_failed=$((sync_failed + 1))
-                    _warn "cannot add: $sync_day $sync_hours tid:$sync_task pid:$sync_project $sync_notes"
-                fi
-                ;;
-            -)
-                if _harvest_delete_entry "$sync_entry"; then
-                    sync_deleted=$((sync_deleted + 1))
-                    _info "deleted: eid:$sync_entry $sync_day $sync_hours $sync_notes"
-                else
-                    sync_failed=$((sync_failed + 1))
-                    _warn "cannot delete eid:$sync_entry (locked or approved?)"
-                fi
-                ;;
-        esac
+        [ "$sync_op" = + ] || continue
+        if _harvest_add_entry "$sync_day" "$sync_hours" "$sync_task" "$sync_project" "$sync_notes"; then
+            sync_added=$((sync_added + 1))
+            _info "added: $sync_day $sync_hours tid:$sync_task pid:$sync_project $sync_notes"
+        else
+            sync_add_failed=$((sync_add_failed + 1))
+            _warn "cannot add: $sync_day $sync_hours tid:$sync_task pid:$sync_project $sync_notes"
+            printf '%s\t%s\t%s\n' "$sync_day" "$sync_task" "$sync_project" >>"$failed_additions" ||
+                _err "cannot record a failed addition"
+        fi
+    done <"$pending_file"
+    _info "syncing deletions..."
+    sync_deleted=0
+    while IFS="$tab" read -r sync_op sync_day sync_hours sync_task sync_project sync_entry sync_notes; do
+        [ "$sync_op" = - ] || continue
+        if grep -Fqx -e "$sync_day$tab$sync_task$tab$sync_project" "$failed_additions"; then
+            deferred_changes=$((deferred_changes + 1))
+            _warn "deferred deletion of eid:$sync_entry after a failed addition for $sync_day tid:$sync_task pid:$sync_project"
+        elif [ "$?" -ne 1 ]; then
+            _err "cannot check failed additions"
+        elif _harvest_delete_entry "$sync_entry"; then
+            sync_deleted=$((sync_deleted + 1))
+            _info "deleted: eid:$sync_entry $sync_day $sync_hours $sync_notes"
+        else
+            sync_delete_failed=$((sync_delete_failed + 1))
+            _warn "cannot delete eid:$sync_entry: $sync_day $sync_hours $sync_notes"
+        fi
     done <"$pending_file"
 
+    sync_failed=$((sync_add_failed + sync_delete_failed))
     _info "sync complete: $sync_added added, $sync_deleted deleted, $sync_failed failed"
     [ "$sync_failed" -eq 0 ] || {
         _warn "see the api log: $logfile"
         return 1
     }
+    ! _plan_has_errors
 }
 
 # --- commands --------------------------------------------------------------
@@ -815,12 +932,17 @@ main() {
         usage
         exit 0
     }
+    command_name=$1
+    shift
+    case $command_name in
+        p|plan) reported_operation=plan; diagnostic_level=warn ;;
+        s|sync) reported_operation=sync; diagnostic_level=warn ;;
+    esac
+    trap '_finish "$?"' 0
+    trap 'exit 130' HUP INT TERM
     _check_dependencies
     _check_trk_version
     _setup_work_directory
-
-    command_name=$1
-    shift
 
     case $command_name in
         l|list) list_time_entries "$@" ;;

@@ -523,7 +523,7 @@ _meta_stream() {
     meta_mode=$1
     meta_filter=${2:-}
     awk -v mode="$meta_mode" -v wanted="$meta_filter" \
-        -v mapfile="$trkfile" -v program="$scriptname" '
+        -v skipped="${3:-}" -v mapfile="${4:-$trkfile}" -v program="$scriptname" '
         function valid_tag(value) {
             return value ~ /^\+[[:alnum:]_][[:alnum:]_-]*(:[[:alnum:]_][[:alnum:]_-]*)?$/
         }
@@ -536,6 +536,11 @@ _meta_stream() {
             return name
         }
         function error(message) {
+            if (mode == "sync" && checking_record) {
+                printf "%s: warn: %s\n", program, message > "/dev/stderr"
+                record_failed = 1
+                return
+            }
             printf "%s: error: %s\n", program, message > "/dev/stderr"
             failed = 1
         }
@@ -689,8 +694,12 @@ _meta_stream() {
             next
         }
         {
+            checking_record = 1
+            record_failed = 0
             processed = process_record($0, NR)
-            if (mode == "expand" || mode == "report" || mode == "materialize")
+            checking_record = 0
+            if (record_failed) print $1 >> skipped
+            else if (mode == "sync" || mode == "expand" || mode == "report" || mode == "materialize")
                 print processed
         }
         END { exit failed }
@@ -878,6 +887,28 @@ _process_query() {
 
 list_records() { _process_query cat expand "$@"; }
 
+# Connector bridge. The caller owns the temporary directory and skipped-date file.
+_list_sync_records() {
+    sync_list_directory=$1
+    sync_list_skipped=$2
+    sync_list_pattern=$3
+    if [ -n "$sync_list_pattern" ]; then
+        _validate_grep_pattern "$sync_list_pattern"
+    fi
+    sync_list_snapshot="$sync_list_directory/trk-snapshot.txt"
+    sync_list_checked="$sync_list_directory/trk-checked.txt"
+    sync_list_expanded="$sync_list_directory/trk-expanded.txt"
+    cat "$trkfile" >"$sync_list_snapshot" || return 1
+    _check_stream "$sync_list_skipped" <"$sync_list_snapshot" >"$sync_list_checked" || return 1
+    _meta_stream sync '' "$sync_list_skipped" "$sync_list_snapshot" \
+        <"$sync_list_checked" >"$sync_list_expanded" || return 1
+    if [ -n "$sync_list_pattern" ]; then
+        grep -e "$sync_list_pattern" "$sync_list_expanded" || [ "$?" -eq 1 ]
+    else
+        cat "$sync_list_expanded"
+    fi
+}
+
 _report_records() {
     awk -v workday="$trk_workday_hours" \
         -v numeric="${TRK_UNFRIENDLY:-}" \
@@ -1003,58 +1034,67 @@ report_records() {
     _process_query _report_records report "$@"
 }
 
+_check_record() {
+    check_day=${1%% *}
+    check_rest=${1#* }
+    check_hours=${check_rest%% *}
+    check_description=${check_rest#* }
+    if [ "$check_rest" = "$1" ]; then
+        check_problem="missing hours and description"
+    elif [ "$check_description" = "$check_rest" ] || [ -z "$check_description" ]; then
+        check_problem="missing description"
+    elif [ "${check_description# }" != "$check_description" ]; then
+        check_problem="fields are not separated by exactly one space"
+    elif ! _validate_record_date "$check_day"; then
+        check_problem="invalid date [$check_day]"
+    elif ! _validate_hours "$check_hours"; then
+        check_problem="invalid hours [$check_hours]"
+    elif ! _validate_description "$check_description"; then
+        check_problem="invalid description or tag"
+    else
+        return 0
+    fi
+    return 1
+}
+
 _check_stream() {
+    check_skipped=${1:-}
     check_line_number=0
     check_valid=0
     check_invalid=0
 
     while IFS= read -r check_line || [ -n "$check_line" ]; do
         check_line_number=$((check_line_number + 1))
+        if [ -n "$check_skipped" ]; then
+            case $check_line in *[![:space:]]*) ;; *) check_line= ;; esac
+        fi
         case $check_line in
-            ''|\#*) continue ;;
-        esac
-
-        check_day=${check_line%% *}
-        check_rest=${check_line#* }
-        if [ "$check_rest" = "$check_line" ]; then
-            _warn "line $check_line_number: missing hours and description"
-            check_invalid=$((check_invalid + 1))
-            continue
-        fi
-        check_hours=${check_rest%% *}
-        check_description=${check_rest#* }
-        if [ "$check_description" = "$check_rest" ] || [ -z "$check_description" ]; then
-            _warn "line $check_line_number: missing description"
-            check_invalid=$((check_invalid + 1))
-            continue
-        fi
-        case $check_description in
-            ' '*)
-                _warn "line $check_line_number: fields are not separated by exactly one space"
-                check_invalid=$((check_invalid + 1))
-                continue
+            ''|\#*) ;;
+            *)
+                if _check_record "$check_line"; then
+                    check_valid=$((check_valid + 1))
+                else
+                    _warn "line $check_line_number: $check_problem"
+                    check_invalid=$((check_invalid + 1))
+                    if [ -n "$check_skipped" ]; then
+                        _validate_record_date "$check_day" || check_day='*'
+                        printf '%s\n' "$check_day" >>"$check_skipped" || return 1
+                        check_line=
+                    fi
+                fi
                 ;;
         esac
-        if ! _validate_record_date "$check_day"; then
-            _warn "line $check_line_number: invalid date [$check_day]"
-            check_invalid=$((check_invalid + 1))
-            continue
+        if [ -n "$check_skipped" ]; then
+            printf '%s\n' "$check_line" || return 1
         fi
-        if ! _validate_hours "$check_hours"; then
-            _warn "line $check_line_number: invalid hours [$check_hours]"
-            check_invalid=$((check_invalid + 1))
-            continue
-        fi
-        if ! _validate_description "$check_description"; then
-            _warn "line $check_line_number: invalid description or tag"
-            check_invalid=$((check_invalid + 1))
-            continue
-        fi
-        check_valid=$((check_valid + 1))
     done
 
-    _info "$check_valid structurally valid record(s), $check_invalid invalid record(s)"
-    [ "$check_invalid" -eq 0 ]
+    if [ -z "$check_skipped" ]; then
+        _info "$check_valid structurally valid record(s), $check_invalid invalid record(s)"
+        [ "$check_invalid" -eq 0 ]
+        return
+    fi
+    return 0
 }
 
 check_records() {

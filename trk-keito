@@ -33,6 +33,17 @@ LC_NUMERIC=C
 export LC_NUMERIC
 
 work_directory=
+reported_operation=
+diagnostic_level=error
+fatal_errors=0
+records_skipped=0
+discovery_errors=0
+deferred_changes=0
+skipped_local=
+skipped_remote=
+api_retries=0
+sync_add_failed=0
+sync_delete_failed=0
 assume_yes=0
 filter=
 filter_mode=auto
@@ -128,8 +139,9 @@ Mirroring and ownership:
     is descriptive and is not used as proof of ownership. Running timers and
     entries created by the web app, CLI, desktop or other APIs are left alone.
 
-    All additions run before deletions. If any addition fails, no deletion is
-    attempted. POST is never retried automatically; rerun sync to converge.
+    Additions run first. A failed addition defers deletions for the same
+    date, task and project while other changes continue.
+    POST is never retried automatically; rerun sync to converge.
 
 Filtering:
     Filtering follows trk. A date expression selects a period and allows both
@@ -170,7 +182,11 @@ Environment:
                               honoured when formatting totals"
 }
 
-_err() { printf '%s: error: %s\n' "$scriptname" "$1" >&2; exit 1; }
+_err() {
+    fatal_errors=1
+    printf '%s: %s: %s\n' "$scriptname" "$diagnostic_level" "$1" >&2
+    exit 1
+}
 _warn() { printf '%s: warn: %s\n' "$scriptname" "$1" >&2; }
 _info() { printf '%s: %s\n' "$scriptname" "$1" >&2; }
 _dbg() {
@@ -180,12 +196,31 @@ _dbg() {
 _require() { command -v "$1" >/dev/null 2>&1 || _err "missing '$1' command"; }
 _check_dependencies() { for dependency in $dependencies; do _require "$dependency"; done; }
 
-_cleanup() { [ -n "$work_directory" ] && rm -rf "$work_directory"; return 0; }
+_finish() {
+    if [ -n "$reported_operation" ]; then
+        if [ -f "$skipped_local" ] && [ -f "$skipped_remote" ]; then
+            records_skipped=$(awk 'END { print NR + 0 }' "$skipped_local" "$skipped_remote")
+        fi
+        error_count=$((fatal_errors + records_skipped + discovery_errors + sync_add_failed + sync_delete_failed))
+        if [ "$1" -ne 0 ] && [ "$error_count" -eq 0 ]; then
+            _warn "$reported_operation exited with status $1"
+            fatal_errors=1
+        fi
+        if [ "$1" -ne 0 ] || [ "$((error_count + deferred_changes + api_retries))" -gt 0 ]; then
+            error_summary="fatal errors: $fatal_errors, skipped records: $records_skipped, discovery errors: $discovery_errors, deferred changes: $deferred_changes"
+            error_summary="$error_summary, API retries: $api_retries"
+            if [ "$reported_operation" = sync ]; then
+                error_summary="$error_summary, failed additions: $sync_add_failed, failed deletions: $sync_delete_failed"
+            fi
+            _info "$reported_operation error summary: $error_summary"
+        fi
+    fi
+    [ -z "$work_directory" ] || rm -rf "$work_directory"
+}
+
 _setup_work_directory() {
     work_directory=$(mktemp -d "${TMPDIR:-/tmp}/trk-keito.XXXXXX") ||
         _err "cannot create a temporary directory"
-    trap '_cleanup' 0
-    trap '_cleanup; exit 130' HUP INT TERM
 }
 
 _confirm() {
@@ -385,7 +420,8 @@ _keito_request() {
             408|429|500|502|503|504|000)
                 if [ "$request_retryable" -eq 0 ] || [ "$request_attempt" -ge "$keito_max_attempts" ]; then return 1; fi
                 request_delay=$(_retry_delay "$request_backoff")
-                _warn "Keito returned $keito_status; retrying in ${request_delay}s"
+                api_retries=$((api_retries + 1))
+                _warn "Keito $request_method returned $keito_status; retrying in ${request_delay}s"
                 sleep "$request_delay"
                 request_backoff=$((request_backoff * 2)); request_attempt=$((request_attempt + 1)) ;;
             *) return 1 ;;
@@ -395,15 +431,24 @@ _keito_request() {
 
 _keito_get_all() {
     page_url=$1
+    page_collection=$2
+    fetch_failure=
     while [ -n "$page_url" ]; do
-        _keito_request GET "$page_url" || _err "Keito GET failed ($keito_status): $(_keito_error_message)"
-        cat "$keito_body_file"; printf '\n'
-        page_next=$(jq -r '.links.next // empty' "$keito_body_file") || _err "unexpected pagination response"
+        if ! _keito_request GET "$page_url"; then
+            fetch_failure="Keito GET failed ($keito_status): $(_keito_error_message)"
+            return 1
+        fi
+        fetch_failure="unexpected Keito $page_collection response"
+        page_next=$(jq -sr --arg collection "$page_collection" '
+            if length == 1 and (.[0] | type == "object" and (.[$collection] | type == "array"))
+            then .[0].links.next // "" else error("expected " + $collection + " array") end' \
+            "$keito_body_file") || return 1
+        cat "$keito_body_file" && printf '\n' || return 1
         case $page_next in
             '') page_url= ;;
             /*) page_url="$keito_origin$page_next" ;;
             "$keito_origin"/*) page_url=$page_next ;;
-            http://*|https://*) _err "refusing cross-origin pagination link: [$page_next]" ;;
+            http://*|https://*) fetch_failure="refusing cross-origin pagination link: [$page_next]"; return 1 ;;
             *) page_url="$keito_origin/$page_next" ;;
         esac
     done
@@ -427,25 +472,30 @@ _keito_time_entries_machine() {
     [ -n "$range_from" ] && entries_url="$entries_url&from=$range_from"
     [ -n "$range_to" ] && entries_url="$entries_url&to=$range_to"
     entries_raw="$work_directory/time-entries.jsonl"
-    _keito_get_all "$entries_url" >"$entries_raw"
-    entries_running=$(jq -r '[.time_entries[] | select(.is_running)] | length' "$entries_raw" |
+    _keito_get_all "$entries_url" time_entries >"$entries_raw" || _err "${fetch_failure:-cannot save Keito time entries}"
+    entries_running=$(jq -r '[.time_entries[] | objects | select(.is_running)] | length' "$entries_raw" |
         awk '{ n += $1 } END { print n + 0 }') || _err "cannot parse Keito entries"
     [ "$entries_running" -eq 0 ] || _warn "$entries_running running Keito timer(s) ignored"
     jq -r --arg sep "$separator" --arg integration "$integration_name" '
-        .time_entries[] | select(.is_running | not)
-        | ((.metadata.integration? // "") | tostring) as $owner
+        .time_entries[]
+        | if type == "object" then . else {} end
+        | select(.is_running | not)
+        | (try (.metadata.integration // "" | tostring) catch "") as $owner
         | (($owner == $integration) or ($owner | startswith($integration + "/"))) as $owned
         | [ (.spent_date // "" | tostring), (.hours | tostring), (.id // "" | tostring),
-            (.task_id // .task.id // "" | tostring),
-            (.project_id // .project.id // "" | tostring),
+            (try (.task_id // .task.id // "" | tostring) catch ""),
+            (try (.project_id // .project.id // "" | tostring) catch ""),
             (.source // "" | tostring), ($owned | tostring),
-            ((.notes // "" | tostring) | gsub("[\\t\\r\\n]"; " ") | gsub($sep; " ")) ]
-        | join($sep)' "$entries_raw" >"$entries_output" || _err "cannot normalise Keito entries"
+            (.notes // "" | tostring) ]
+        | map(gsub("[\\t\\r\\n]"; " ") | gsub($sep; " ")) | join($sep)' \
+        "$entries_raw" >"$entries_output" || _err "cannot normalise Keito entries"
 }
 
 _keito_add_entry() {
     add_day=$1; add_hours=$2; add_task_id=$3; add_project_id=$4; add_notes=$5; add_billable=$6
     add_payload="$work_directory/payload.json"
+    keito_status=local
+    keito_last_error="cannot build the create payload"
     jq -n --arg project_id "$add_project_id" --arg task_id "$add_task_id" \
         --arg spent_date "$add_day" --argjson hours "$add_hours" --arg notes "$add_notes" \
         --arg source "$keito_source" --argjson billable "$add_billable" \
@@ -453,7 +503,7 @@ _keito_add_entry() {
         '{project_id: $project_id, task_id: $task_id, spent_date: $spent_date,
           hours: $hours, notes: $notes, source: $source, billable: $billable,
           metadata: {integration: $integration, integration_version: $integration_version}}' \
-        >"$add_payload" 2>/dev/null || _err "cannot build create payload"
+        >"$add_payload" 2>/dev/null || return 1
     _keito_request POST "$keito_api/time_entries" "$add_payload" && return 0
     keito_last_error=$(_keito_error_message); return 1
 }
@@ -468,15 +518,15 @@ _keito_delete_entry() {
 
 _refresh_projects() {
     projects_new="$work_directory/projects.jsonl"
-    _keito_get_all "$keito_api/projects?is_active=true&per_page=100" >"$projects_new"
-    jq -e '.projects | arrays' "$projects_new" >/dev/null || _err "unexpected projects response"
+    _keito_get_all "$keito_api/projects?is_active=true&per_page=100" projects >"$projects_new" ||
+        _err "${fetch_failure:-cannot save Keito projects}"
     mv "$projects_new" "$projects_cache" || _err "cannot update project cache"
     rm -f "$inventory_cache" || _err "cannot invalidate combined inventory cache"
 }
 _refresh_tasks() {
     tasks_new="$work_directory/tasks.jsonl"
-    _keito_get_all "$keito_api/tasks?is_active=true&per_page=100" >"$tasks_new"
-    jq -e '.tasks | arrays' "$tasks_new" >/dev/null || _err "unexpected tasks response"
+    _keito_get_all "$keito_api/tasks?is_active=true&per_page=100" tasks >"$tasks_new" ||
+        _err "${fetch_failure:-cannot save Keito tasks}"
     mv "$tasks_new" "$tasks_cache" || _err "cannot update task cache"
     rm -f "$inventory_cache" || _err "cannot invalidate combined inventory cache"
 }
@@ -491,10 +541,13 @@ _refresh_project_tasks() {
     mkdir -p "$project_tasks_directory" ||
         _err "cannot create project-task cache: [$project_tasks_directory]"
     project_tasks_new="$work_directory/project-tasks-$project_tasks_id.jsonl"
-    _keito_get_all "$keito_api/tasks?project_id=$project_tasks_id&is_active=true&per_page=100" \
-        >"$project_tasks_new"
-    jq -e '.tasks | arrays' "$project_tasks_new" >/dev/null ||
-        _err "unexpected project tasks response for [$project_tasks_id]"
+    fetch_failure=
+    project_tasks_error="cannot fetch task assignments for project [$project_tasks_id]"
+    _keito_get_all "$keito_api/tasks?project_id=$project_tasks_id&is_active=true&per_page=100" tasks \
+        >"$project_tasks_new" || {
+        project_tasks_error="$project_tasks_error${fetch_failure:+: $fetch_failure}"
+        return 1
+    }
     mv "$project_tasks_new" "$project_tasks_cache" ||
         _err "cannot update task cache for project [$project_tasks_id]"
     rm -f "$inventory_cache" || _err "cannot invalidate combined inventory cache"
@@ -504,7 +557,8 @@ _ensure_tasks() { [ -s "$tasks_cache" ] || _refresh_tasks; }
 _ensure_project_tasks() {
     ensured_project_id=$1
     ensured_project_cache=$(_project_tasks_cache_path "$ensured_project_id")
-    [ -s "$ensured_project_cache" ] || _refresh_project_tasks "$ensured_project_id"
+    [ -s "$ensured_project_cache" ] || _refresh_project_tasks "$ensured_project_id" ||
+        _err "$project_tasks_error"
 }
 
 print_projects() {
@@ -535,7 +589,8 @@ print_tasks() {
     _keito_setup
     if [ -n "$tasks_project_id" ]; then
         _is_id "$tasks_project_id" || _err "invalid project id: [$tasks_project_id]"
-        [ -z "$refresh_tasks" ] || _refresh_project_tasks "$tasks_project_id"
+        [ -z "$refresh_tasks" ] || _refresh_project_tasks "$tasks_project_id" ||
+            _err "$project_tasks_error"
         _ensure_project_tasks "$tasks_project_id"
         tasks_source=$(_project_tasks_cache_path "$tasks_project_id")
     else
@@ -589,7 +644,7 @@ _build_inventory() {
         _is_id "$inventory_project_id" ||
             _err "invalid project id in Keito inventory: [$inventory_project_id]"
         if [ "$inventory_refresh_assignments" -eq 1 ]; then
-            _refresh_project_tasks "$inventory_project_id"
+            _refresh_project_tasks "$inventory_project_id" || _err "$project_tasks_error"
         else
             _ensure_project_tasks "$inventory_project_id"
         fi
@@ -680,15 +735,28 @@ _normalization_awk='
 # Output: day hours task project notes billable
 _trk_entries_machine() {
     trk_entries_output=$1; trk_entries_filter=$2; trk_raw="$work_directory/trk-records.txt"
-    if [ -n "$trk_entries_filter" ]; then
-        _trk l --grep "$trk_entries_filter" >"$trk_raw"; trk_list_status=$?
-        [ "$trk_list_status" -le 1 ] || _err "cannot list filtered trk records"
+    if [ -n "$reported_operation" ] && _trk_run command -v _list_sync_records >/dev/null 2>&1; then
+        _trk_run _list_sync_records "$work_directory" "$skipped_local" "$trk_entries_filter" \
+            >"$trk_raw" || _err "cannot list trk records"
+    elif [ -n "$trk_entries_filter" ]; then
+        _check_trkfile
+        trk_list_log="$work_directory/trk-list.log"
+        _trk l --grep "$trk_entries_filter" >"$trk_raw" 2>"$trk_list_log"
+        trk_list_status=$?
+        cat "$trk_list_log" >&2
+        # Older trk versions return 1 for an empty selection.
+        if [ "$trk_list_status" -gt 1 ] ||
+            { [ "$trk_list_status" -eq 1 ] && grep -qv ': debug:' "$trk_list_log"; }; then
+            _err "cannot list filtered trk records"
+        fi
     else
+        _check_trkfile
         _trk l >"$trk_raw" || _err "cannot list trk records"
     fi
     awk -v OFS="$separator" -v sep="$separator" -v task_marker="$trk_task_tag" \
         -v project_marker="$trk_project_tag" -v billable_marker="$trk_billable_tag" \
-        -v decimals="$keito_hours_decimals" -v program="$scriptname" \
+        -v decimals="$keito_hours_decimals" -v program="$scriptname" -v level="$diagnostic_level" \
+        -v skipped="$skipped_local" -v partial="$reported_operation" \
         "$_normalization_awk"'
         function valid_id(value) { return value ~ /^[A-Za-z0-9_][A-Za-z0-9_-]*$/ }
         {
@@ -708,7 +776,10 @@ _trk_entries_machine() {
             intended=task_count>0 || project_count>0
             if (!intended) next
             if (task_count != 1 || project_count != 1 || !valid_id(task_id) || !valid_id(project_id)) {
-                printf "%s: error: invalid Keito mapping: %s\n",program,$0 > "/dev/stderr"; invalid++; next
+                printf "%s: %s: invalid Keito mapping: %s\n",program,level,$0 > "/dev/stderr"
+                if (partial == "") invalid++
+                else print day >> skipped
+                next
             }
             notes=normalise_notes(notes); gsub(sep," ",notes)
             printf "%s%s%.*f%s%s%s%s%s%s%s%s\n",day,OFS,decimals,hours,OFS,task_id,OFS,project_id,OFS,notes,OFS,billable
@@ -723,34 +794,48 @@ _validate_project_task_pairs() {
     validation_input=$1
     validation_pairs="$work_directory/project-task-pairs.data"
     validation_projects="$work_directory/project-task-projects.txt"
-    awk -F"$separator" -v OFS="$separator" '{ print $4,$3 }' "$validation_input" |
-        LC_ALL=C sort -u >"$validation_pairs"
+    invalid_pairs="$work_directory/invalid-project-task-pairs.data"
+    : >"$invalid_pairs" || _err "cannot initialise the invalid project-task association file"
+    awk -F"$separator" -v OFS="$separator" '{ print $4,$3 }' "$validation_input" \
+        >"$work_directory/project-task-pairs-unsorted.data" ||
+        _err "cannot select project-task associations"
+    LC_ALL=C sort -u "$work_directory/project-task-pairs-unsorted.data" >"$validation_pairs" ||
+        _err "cannot sort project-task associations"
     validated_pair_count=$(wc -l <"$validation_pairs" | tr -d ' ')
     [ -s "$validation_pairs" ] || return 0
-    awk -F"$separator" '!seen[$1]++ { print $1 }' "$validation_pairs" >"$validation_projects"
+    awk -F"$separator" '!seen[$1]++ { print $1 }' "$validation_pairs" >"$validation_projects" ||
+        _err "cannot select projects to validate"
 
-    validation_failed=0
     while IFS= read -r validation_project; do
-        _refresh_project_tasks "$validation_project"
-        validation_cache=$(_project_tasks_cache_path "$validation_project")
-        validation_task_ids="$work_directory/project-task-ids-$validation_project.txt"
-        validation_project_pairs="$work_directory/project-task-pairs-$validation_project.data"
-        jq -r '.tasks[] | .id | tostring' "$validation_cache" |
-            LC_ALL=C sort -u >"$validation_task_ids" ||
-            _err "cannot parse task assignments for project [$validation_project]"
+        validation_project_pairs="$work_directory/project-task-pairs.data.current"
         awk -F"$separator" -v project="$validation_project" '$1 == project' \
-            "$validation_pairs" >"$validation_project_pairs"
+            "$validation_pairs" >"$validation_project_pairs" ||
+            _err "cannot select task assignments for project [$validation_project]"
+        if ! _refresh_project_tasks "$validation_project"; then
+            [ -n "$reported_operation" ] || _err "$project_tasks_error"
+            _warn "$project_tasks_error"
+            discovery_errors=$((discovery_errors + 1))
+            cat "$validation_project_pairs" >>"$invalid_pairs" || _err "cannot record invalid task assignments"
+            continue
+        fi
+        validation_cache=$(_project_tasks_cache_path "$validation_project")
+        validation_task_ids="$work_directory/project-task-ids.txt"
+        jq -r '.tasks[] | objects | .id | tostring' "$validation_cache" >"$validation_task_ids" ||
+            _err "cannot parse task assignments for project [$validation_project]"
         while IFS="$separator" read -r validation_pair_project validation_task; do
-            if ! grep -Fqx -e "$validation_task" "$validation_task_ids"; then
-                printf '%s: error: task [%s] is not actively assigned to project [%s]\n' \
-                    "$scriptname" "$validation_task" "$validation_pair_project" >&2
-                validation_failed=$((validation_failed + 1))
+            if grep -Fqx -e "$validation_task" "$validation_task_ids"; then
+                continue
+            elif [ "$?" -ne 1 ]; then
+                _err "cannot read task assignments for project [$validation_pair_project]"
             fi
+            validation_message="task [$validation_task] is not actively assigned to project [$validation_pair_project]"
+            [ -n "$reported_operation" ] || _err "$validation_message"
+            _warn "$validation_message"
+            printf '%s%s%s\n' "$validation_pair_project" "$separator" "$validation_task" >>"$invalid_pairs" ||
+                _err "cannot record an invalid task assignment"
         done <"$validation_project_pairs"
     done <"$validation_projects"
-    [ "$validation_failed" -eq 0 ] ||
-        _err "$validation_failed invalid project-task association(s); operation aborted"
-    _dbg "validated $validated_pair_count project-task association(s)"
+    _dbg "checked $validated_pair_count project-task association(s)"
 }
 
 # Input: day hours entry task project source owned notes
@@ -758,14 +843,22 @@ _validate_project_task_pairs() {
 _keito_entries_key_machine() {
     key_input=$1; key_output=$2
     awk -F"$separator" -v OFS="$separator" -v decimals="$keito_hours_decimals" \
-        -v program="$scriptname" "$_normalization_awk"'
+        -v program="$scriptname" -v level="$diagnostic_level" -v skipped="$skipped_remote" \
+        -v partial="$reported_operation" "$_normalization_awk"'
         function valid_id(v) { return v ~ /^[A-Za-z0-9_][A-Za-z0-9_-]*$/ }
         function valid_date(v) { return v ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ }
         function valid_hours(v) { return v ~ /^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ }
         {
             if (NF != 8 || !valid_date($1) || !valid_hours($2) || !valid_id($3) ||
                 !valid_id($4) || !valid_id($5) || ($7 != "true" && $7 != "false")) {
-                printf "%s: error: malformed Keito entry: %s\n",program,$0 > "/dev/stderr"; invalid++; next
+                printf "%s: %s: malformed Keito entry: %s\n",program,level,$0 > "/dev/stderr"
+                if (partial == "") invalid++
+                else {
+                    day = valid_date($1) ? $1 : "*"
+                    if (valid_id($4) && valid_id($5)) print day,$4,$5 >> skipped
+                    else print day >> skipped
+                }
+                next
             }
             notes=normalise_notes($8)
             printf "%s%s%.*f%s%s%s%s%s%s%s%s%s%s%s%s\n",$1,OFS,decimals,$2,OFS,$4,OFS,$5,OFS,notes,OFS,$3,OFS,$6,OFS,$7
@@ -774,24 +867,67 @@ _keito_entries_key_machine() {
         _err "cannot safely normalise Keito entries"
 }
 
+_prepare_plan() {
+    skipped_local="$work_directory/skipped-local.txt"
+    skipped_remote="$work_directory/skipped-remote.txt"
+    : >"$skipped_local" && : >"$skipped_remote" || _err "cannot initialise the skipped record files"
+}
+
+_plan_has_errors() {
+    [ -s "$skipped_local" ] || [ -s "$skipped_remote" ] || [ "$discovery_errors" -gt 0 ]
+}
+
+# Missing local entries can make deletions unsafe. Missing remote entries can
+# also make additions duplicates. Limit deferrals to the identifiable scope.
+_filter_plan() {
+    deferred_count="$work_directory/deferred.count"
+    awk -F"$separator" -v local_skips="$skipped_local" -v remote_skips="$skipped_remote" \
+        -v deferred="$deferred_count" '
+        function load(path, keys,   line, status) {
+            while ((status = (getline line < path)) > 0) keys[line] = 1
+            close(path)
+            if (status < 0) exit 1
+        }
+        BEGIN { load(local_skips, local); load(remote_skips, remote) }
+        {
+            scope = $2 FS $4 FS $5
+            destination = "*" FS $4 FS $5
+            if ($1 != "=" && ("*" in remote || $2 in remote || scope in remote || destination in remote) ||
+                $1 == "-" && ("*" in local || $2 in local || scope in local)) {
+                count++
+                next
+            }
+            print
+        }
+        END { print count + 0 > deferred }' "$1" >"$2" ||
+        _err "cannot filter changes affected by skipped records"
+    plan_deferred=$(cat "$deferred_count") || _err "cannot read the deferred change count"
+    deferred_changes=$((deferred_changes + plan_deferred))
+    [ "$plan_deferred" -eq 0 ] || _warn "$plan_deferred planned change(s) deferred due to incomplete data"
+}
+
 # --- plan and sync ---------------------------------------------------------
 
 # Plan: op day hours task project entry notes billable source
 _build_plan() {
-    plan_output=$1; _check_trkfile
+    plan_output=$1; _prepare_plan
     trk_selected="$work_directory/trk-selected.data"; trk_scope="$work_directory/trk-scope.data"
     _trk_entries_machine "$trk_selected" "$filter_pattern"
-    if [ "$filter_selects_period" -eq 1 ]; then cp "$trk_selected" "$trk_scope"; else : >"$trk_scope"; fi
+    if [ "$filter_selects_period" -eq 1 ]; then
+        cp "$trk_selected" "$trk_scope" || _err "cannot prepare trk records for comparison"
+    fi
     keito_raw="$work_directory/keito-raw.data"; keito_keyed="$work_directory/keito-keyed.data"
     _keito_time_entries_machine "$keito_raw"; _keito_entries_key_machine "$keito_raw" "$keito_keyed"
     _dbg "matching $(wc -l <"$trk_selected") trk record(s) and $(wc -l <"$keito_keyed") Keito entries"
-    unmanaged_file="$work_directory/unmanaged.count"; : >"$unmanaged_file"
+    unmanaged_file="$work_directory/unmanaged.count"
+    : >"$unmanaged_file" || _err "cannot initialise the unmanaged entry count"
     {
         awk -F"$separator" -v OFS="$separator" -v reference="$keito_keyed" '
             BEGIN { while ((getline line < reference)>0) { split(line,p,FS); available[p[1] FS p[2] FS p[3] FS p[4] FS p[5]]++ } close(reference) }
             { key=$1 FS $2 FS $3 FS $4 FS $5
               if (used[key] < available[key]) { used[key]++; print "=",$1,$2,$3,$4,"-",$5,$6,"-" }
-              else print "+",$1,$2,$3,$4,"-",$5,$6,"-" }' "$trk_selected"
+              else print "+",$1,$2,$3,$4,"-",$5,$6,"-" }' "$trk_selected" ||
+            _err "cannot compare trk records"
         if [ "$filter_selects_period" -eq 1 ]; then
             awk -F"$separator" -v OFS="$separator" -v reference="$trk_scope" -v unmanaged_file="$unmanaged_file" '
                 BEGIN { while ((getline line < reference)>0) { split(line,p,FS); available[p[1] FS p[2] FS p[3] FS p[4] FS p[5]]++ } close(reference) }
@@ -802,20 +938,33 @@ _build_plan() {
                 END {
                     for (source in unmanaged)
                         printf "%s %d\n", source, unmanaged[source] > unmanaged_file
-                }' "$keito_keyed"
+                }' "$keito_keyed" || _err "cannot compare Keito entries"
         fi
-    } | LC_ALL=C sort -t "$separator" -k2,2 -k1,1 -k3,3 >"$plan_output"
+    } >"$work_directory/unsorted-plan.data" || _err "cannot write the plan"
+    plan_candidates="$work_directory/plan-candidates.data"
+    _filter_plan "$work_directory/unsorted-plan.data" "$plan_candidates"
     validation_additions="$work_directory/validation-additions.data"
     awk -F"$separator" -v OFS="$separator" '$1 == "+" { print $2,$3,$4,$5,$7,$8 }' \
-        "$plan_output" >"$validation_additions"
+        "$plan_candidates" >"$validation_additions" || _err "cannot select additions to validate"
     _validate_project_task_pairs "$validation_additions"
+    if [ -s "$invalid_pairs" ]; then
+        validated_candidates="$work_directory/validated-candidates.data"
+        awk -F"$separator" -v OFS="$separator" -v skipped="$skipped_local" -v invalid="$invalid_pairs" '
+            FILENAME == invalid { rejected[$0] = 1; next }
+            $1 == "+" && ($5 FS $4) in rejected { print $2,$4,$5 >> skipped; next }
+            { print }' "$invalid_pairs" "$plan_candidates" >"$validated_candidates" ||
+            _err "cannot filter additions with invalid task assignments"
+        _filter_plan "$validated_candidates" "$plan_candidates"
+    fi
+    LC_ALL=C sort -t "$separator" -k2,2 -k1,1 -k3,3 "$plan_candidates" >"$plan_output" ||
+        _err "cannot sort the plan"
     if [ -s "$unmanaged_file" ]; then
         while read -r unmanaged_source unmanaged_count; do
             _info "left alone: $unmanaged_count unmatched entry/entries from '$unmanaged_source'"
         done <"$unmanaged_file"
     fi
     if [ "$filter_selects_period" -eq 1 ]; then
-        [ -s "$trk_scope" ] || [ ! -s "$keito_keyed" ] ||
+        [ -s "$trk_scope" ] || [ ! -s "$keito_keyed" ] || _plan_has_errors ||
             _warn "no mirrored trk record in scope; every unmatched managed entry is a deletion candidate"
     else
         _warn "grep filter: additions only; deletions skipped"
@@ -823,38 +972,45 @@ _build_plan() {
 }
 
 _print_plan() {
-    awk -F"$separator" '{
-        symbol=$1=="="?"\342\234\223":$1
-        line=symbol " " $2 " " $3 " tid:" $4 " pid:" $5
-        if ($6!="-") line=line " eid:" $6
-        if ($8=="true") line=line " billable"
-        if ($9!="-") line=line " src:" $9
-        if ($7!="") line=line " " $7
-        print line
-    }' "$1"
+    awk -F"$separator" -v selection="${2:-all}" '
+        (selection == "matched" && $1 != "=") || (selection == "pending" && $1 == "=") { next }
+        {
+            symbol=$1=="="?"\342\234\223":$1
+            line=symbol " " $2 " " $3 " tid:" $4 " pid:" $5
+            if ($6!="-") line=line " eid:" $6
+            if ($8=="true") line=line " billable"
+            if ($9!="-") line=line " src:" $9
+            if ($7!="") line=line " " $7
+            print line
+        }' "$1" || _err "cannot print the plan"
 }
 
 plan() {
     _parse_filter "$@"; _resolve_date_range; _keito_setup
     plan_file="$work_directory/plan.data"; _build_plan "$plan_file"
-    _info "plan:"; _print_plan "$plan_file" | grep -e '^✓' || :
-    printf '\n'; _print_plan "$plan_file" | grep -v -e '^✓' || :
+    _info "plan:"; _print_plan "$plan_file" matched
+    printf '\n'; _print_plan "$plan_file" pending
+    ! _plan_has_errors
 }
 
 sync() {
     _parse_filter "$@"; _resolve_date_range; _keito_setup
     plan_file="$work_directory/plan.data"; _build_plan "$plan_file"
     pending_file="$work_directory/pending.data"
-    grep -v -e "^=$separator" "$plan_file" >"$pending_file" || :
-    if [ ! -s "$pending_file" ]; then _info "nothing to sync"; return 0; fi
+    awk -F"$separator" '$1 != "="' "$plan_file" >"$pending_file" ||
+        _err "cannot select pending changes"
+    if [ ! -s "$pending_file" ]; then _info "nothing to sync"; ! _plan_has_errors; return; fi
     _print_plan "$pending_file"; printf '\n'
-    deletion_count=$(grep -c -e "^-$separator" "$pending_file" || :)
+    deletion_count=$(awk -F"$separator" '$1 == "-" { count++ } END { print count + 0 }' "$pending_file") ||
+        _err "cannot count pending deletions"
     if [ "$deletion_count" -gt 0 ]; then
         _confirm "$deletion_count managed Keito entry/entries will be deleted, continue?" ||
             _err "deletion not authorised; rerun interactively or pass -y"
     fi
 
-    _info "syncing additions..."; sync_added=0; sync_add_failed=0
+    failed_additions="$work_directory/failed-additions.data"
+    : >"$failed_additions" || _err "cannot initialise the failed addition file"
+    _info "syncing additions..."; sync_added=0
     while IFS="$separator" read -r sync_op sync_day sync_hours sync_task sync_project \
         sync_entry sync_notes sync_billable sync_source; do
         [ "$sync_op" = + ] || continue
@@ -863,26 +1019,30 @@ sync() {
         else
             sync_add_failed=$((sync_add_failed+1))
             _warn "cannot add ($keito_status): $sync_day $sync_hours tid:$sync_task pid:$sync_project - $keito_last_error"
+            printf '%s%s%s%s%s\n' "$sync_day" "$separator" "$sync_task" "$separator" "$sync_project" >>"$failed_additions" ||
+                _err "cannot record a failed addition"
         fi
     done <"$pending_file"
-    if [ "$sync_add_failed" -gt 0 ]; then
-        _warn "$sync_add_failed addition(s) failed; no deletion attempted"
-        _warn "rerun sync after checking: $logfile"; return 1
-    fi
-
-    _info "syncing deletions..."; sync_deleted=0; sync_delete_failed=0
+    _info "syncing deletions..."; sync_deleted=0
     while IFS="$separator" read -r sync_op sync_day sync_hours sync_task sync_project \
         sync_entry sync_notes sync_billable sync_source; do
         [ "$sync_op" = - ] || continue
-        if _keito_delete_entry "$sync_entry"; then
+        if grep -Fqx -e "$sync_day$separator$sync_task$separator$sync_project" "$failed_additions"; then
+            deferred_changes=$((deferred_changes + 1))
+            _warn "deferred deletion of eid:$sync_entry after a failed addition for $sync_day tid:$sync_task pid:$sync_project"
+        elif [ "$?" -ne 1 ]; then
+            _err "cannot check failed additions"
+        elif _keito_delete_entry "$sync_entry"; then
             sync_deleted=$((sync_deleted+1)); _info "deleted: eid:$sync_entry $sync_day $sync_hours $sync_notes"
         else
             sync_delete_failed=$((sync_delete_failed+1))
             _warn "cannot delete eid:$sync_entry ($keito_status): $keito_last_error"
         fi
     done <"$pending_file"
-    _info "sync complete: $sync_added added, $sync_deleted deleted, $sync_delete_failed failed"
-    [ "$sync_delete_failed" -eq 0 ] || { _warn "rerun sync after checking: $logfile"; return 1; }
+    sync_failed=$((sync_add_failed + sync_delete_failed))
+    _info "sync complete: $sync_added added, $sync_deleted deleted, $sync_failed failed"
+    [ "$sync_failed" -eq 0 ] || { _warn "rerun sync after checking: $logfile"; return 1; }
+    ! _plan_has_errors
 }
 
 # --- direct commands -------------------------------------------------------
@@ -970,8 +1130,14 @@ main() {
         h|help|-h|--help) helpmsg; exit 0 ;;
         -v|--version) printf '%s %s\n' "$scriptname" "$version"; exit 0 ;;
     esac
-    _check_dependencies; _check_trk_version; _validate_config; _setup_work_directory
     command_name=$1; shift
+    case $command_name in
+        p|plan) reported_operation=plan; diagnostic_level=warn ;;
+        s|sync) reported_operation=sync; diagnostic_level=warn ;;
+    esac
+    trap '_finish "$?"' 0
+    trap 'exit 130' HUP INT TERM
+    _check_dependencies; _check_trk_version; _validate_config; _setup_work_directory
     case $command_name in
         l|list) list_time_entries "$@" ;;
         j|projects) print_projects '' "$@" ;;

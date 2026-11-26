@@ -315,6 +315,16 @@ standalone program with its own help, configuration and dependencies:
 trk NAME help
 ```
 
+Harvest, Jira and Keito report entry errors on stderr and continue processing
+independent entries. If a record is skipped or a write fails, `plan` and `sync`
+finish the remaining work and exit with status 1. When errors occur, the final
+summary includes skipped records, discovery errors, deferred changes, API
+retries where supported, and failed additions and deletions during `sync`.
+
+When an addition fails, deletions for the same date and destination are
+deferred. An unreadable remote inventory stops the operation if the connector
+cannot identify which entries are affected.
+
 `trk run` exists as a narrow bridge for extensions that need a core helper;
 those helpers are internal and less stable than the public commands.
 

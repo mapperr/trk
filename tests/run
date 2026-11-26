@@ -480,6 +480,31 @@ test_extension_helper_bridge() {
     assert_file_eq '1h' "$stdout"
 }
 
+test_connector_records_skip_invalid_entries() {
+    new_case || return 1
+    skipped="$case_dir/skipped.txt"
+    : >"$skipped"
+    printf '%s\n' \
+        '# map: ++work +jid:OPS-1' \
+        '2026-09-01 invalid ++work bad hours' \
+        '2026-09-02 1 ++missing bad mapping' \
+        '2026-09-03 1 ++work keep' \
+        '2026-09-04 1 ++work filtered out' >"$trkfile"
+    run_trk run _list_sync_records "$case_dir" "$skipped" 'keep'
+    assert_status 0 || return 1
+    assert_file_eq '2026-09-03 1 +jid:OPS-1 keep' "$stdout" || return 1
+    assert_file_eq '2026-09-01
+2026-09-02' "$skipped" || return 1
+    assert_contains 'warn: line 2: invalid hours' "$stderr" || return 1
+    assert_contains 'warn: line 3: mapping missing' "$stderr" || return 1
+
+    printf '%s\n' '# map: ++work +jid:OPS-2' >>"$trkfile"
+    run_trk run _list_sync_records "$case_dir" "$skipped" 'keep'
+    assert_status 1 || return 1
+    assert_file_eq '' "$stdout" || return 1
+    assert_contains 'duplicate mapping for [++work]' "$stderr"
+}
+
 test_editor_dispatch() {
     new_case || return 1
     printf '%s\n' \
@@ -517,6 +542,7 @@ run_test 'invalid workday is rejected' test_invalid_workday_is_rejected
 run_test 'invalid grep is rejected' test_invalid_grep_is_rejected
 run_test 'extension dispatch' test_plugin_dispatch
 run_test 'extension helper bridge' test_extension_helper_bridge
+run_test 'connector records skip invalid entries and reject invalid map definitions' test_connector_records_skip_invalid_entries
 run_test 'editor dispatch' test_editor_dispatch
 
 printf '1..%d\n' "$total"

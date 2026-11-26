@@ -29,6 +29,17 @@ LC_NUMERIC=C
 export LC_NUMERIC
 
 work_directory=
+reported_operation=
+diagnostic_level=error
+fatal_errors=0
+records_skipped=0
+discovery_errors=0
+deferred_changes=0
+skipped_local=
+skipped_remote=
+api_retries=0
+sync_add_failed=0
+sync_delete_failed=0
 assume_yes=0
 filter=
 filter_mode=auto
@@ -89,7 +100,8 @@ Ownership:
 Mirroring:
     trk is the source of truth. Date, seconds, Jira issue id and normalised
     notes are compared as a multiset, so duplicate records remain duplicates.
-    Additions complete before deletions; if any POST fails, no DELETE runs.
+    Additions run first. A failed addition defers deletions for the same issue
+    and date while other changes continue.
     POST is never retried automatically. Rerun sync to converge after checking.
 
 Filtering:
@@ -132,18 +144,41 @@ Environment:
                             honoured when formatting totals"
 }
 
-_err() { printf '%s: error: %s\n' "$scriptname" "$1" >&2; exit 1; }
+_err() {
+    fatal_errors=1
+    printf '%s: %s: %s\n' "$scriptname" "$diagnostic_level" "$1" >&2
+    exit 1
+}
 _warn() { printf '%s: warn: %s\n' "$scriptname" "$1" >&2; }
 _info() { printf '%s: %s\n' "$scriptname" "$1" >&2; }
 _dbg() { [ -n "${TRK_DEBUG:-}" ] && printf '%s: debug: %s\n' "$scriptname" "$1" >&2; return 0; }
 _require() { command -v "$1" >/dev/null 2>&1 || _err "missing '$1' command"; }
 _check_dependencies() { for dependency in $dependencies; do _require "$dependency"; done; }
 
-_cleanup() { [ -n "$work_directory" ] && rm -rf "$work_directory"; return 0; }
+_finish() {
+    if [ -n "$reported_operation" ]; then
+        if [ -f "$skipped_local" ] && [ -f "$skipped_remote" ]; then
+            records_skipped=$(awk 'END { print NR + 0 }' "$skipped_local" "$skipped_remote")
+        fi
+        error_count=$((fatal_errors + records_skipped + discovery_errors + sync_add_failed + sync_delete_failed))
+        if [ "$1" -ne 0 ] && [ "$error_count" -eq 0 ]; then
+            _warn "$reported_operation exited with status $1"
+            fatal_errors=1
+        fi
+        if [ "$1" -ne 0 ] || [ "$((error_count + deferred_changes + api_retries))" -gt 0 ]; then
+            error_summary="fatal errors: $fatal_errors, skipped records: $records_skipped, discovery errors: $discovery_errors, deferred changes: $deferred_changes"
+            error_summary="$error_summary, API retries: $api_retries"
+            if [ "$reported_operation" = sync ]; then
+                error_summary="$error_summary, failed additions: $sync_add_failed, failed deletions: $sync_delete_failed"
+            fi
+            _info "$reported_operation error summary: $error_summary"
+        fi
+    fi
+    [ -z "$work_directory" ] || rm -rf "$work_directory"
+}
+
 _setup_work_directory() {
     work_directory=$(mktemp -d "${TMPDIR:-/tmp}/trk-jira.XXXXXX") || _err "cannot create a temporary directory"
-    trap '_cleanup' 0
-    trap '_cleanup; exit 130' HUP INT TERM
 }
 _confirm() {
     [ "$assume_yes" -eq 1 ] && return 0
@@ -275,7 +310,10 @@ _http_request() {
         _dbg "$svc $method $url -> $http_status"
         case $http_status in 2*) return 0 ;; 408|429|500|502|503|504|000)
             if [ "$retryable" -eq 0 ] || [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-            delay=$(_retry_delay "$backoff"); _warn "$svc returned $http_status; retrying in ${delay}s"; sleep "$delay"
+            delay=$(_retry_delay "$backoff")
+            api_retries=$((api_retries + 1))
+            _warn "$svc $method returned $http_status; retrying in ${delay}s"
+            sleep "$delay"
             backoff=$((backoff*2)); attempt=$((attempt+1)) ;; *) return 1 ;; esac
     done
 }
@@ -332,13 +370,21 @@ _issue_cached() {
     awk -F"$separator" -v issue="$lookup" '$1==issue||$2==issue||$3==issue{found=1;exit} END{exit !found}' "$issue_map_cache"
 }
 _resolve_issue() {
-    ref=$(_normalize_issue_ref "$1"); _valid_issue_ref "$ref" || _err "invalid Jira issue key or id: [$1]"
+    ref=$(_normalize_issue_ref "$1")
+    if ! _valid_issue_ref "$ref"; then
+        resolve_error="invalid Jira issue key or id: [$1]"
+        return 1
+    fi
     _issue_cached "$ref" && return
-    _jira_get "$jira_base_url/rest/api/3/issue/$ref?fields=summary,project" ||
-        _err "cannot resolve Jira issue [$ref] ($http_status): $(_error_message)"
+    if ! _jira_get "$jira_base_url/rest/api/3/issue/$ref?fields=summary,project"; then
+        resolve_error="cannot resolve Jira issue [$ref] ($http_status): $(_error_message)"
+        return 1
+    fi
     key=$(jq -r '.key//empty' "$response_body"); id=$(jq -r '.id//empty' "$response_body")
-    _valid_issue_ref "$key" || _err "invalid issue key in Jira response for [$ref]"
-    _is_positive_integer "$id" || _err "invalid issue id in Jira response for [$ref]"
+    if ! _valid_issue_ref "$key" || ! _is_positive_integer "$id"; then
+        resolve_error="invalid issue key or id in Jira response for [$ref]"
+        return 1
+    fi
     jq -r --arg sep "$separator" --arg lookup "$ref" '
         [$lookup,(.key|tostring),(.id|tostring),(.fields.project.key//"-"|tostring),
          ((.fields.project.name//"-"|tostring)|gsub("[\\t\\r\\n]";" ")|gsub($sep;" ")),
@@ -368,9 +414,26 @@ _normalization_awk='
 # Output: day seconds issue-ref notes
 _trk_entries_unresolved() {
     unresolved_output=$1; unresolved_filter=$2; unresolved_raw="$work_directory/trk-records.txt"
-    if [ -n "$unresolved_filter" ]; then _trk l --grep "$unresolved_filter" >"$unresolved_raw"; trk_list_status=$?; [ "$trk_list_status" -le 1 ] || _err "cannot list filtered trk records"
-    else _trk l >"$unresolved_raw" || _err "cannot list trk records"; fi
+    if [ -n "$reported_operation" ] && _trk_run command -v _list_sync_records >/dev/null 2>&1; then
+        _trk_run _list_sync_records "$work_directory" "$skipped_local" "$unresolved_filter" \
+            >"$unresolved_raw" || _err "cannot list trk records"
+    elif [ -n "$unresolved_filter" ]; then
+        _check_trkfile
+        trk_list_log="$work_directory/trk-list.log"
+        _trk l --grep "$unresolved_filter" >"$unresolved_raw" 2>"$trk_list_log"
+        trk_list_status=$?
+        cat "$trk_list_log" >&2
+        # Older trk versions return 1 for an empty selection.
+        if [ "$trk_list_status" -gt 1 ] ||
+            { [ "$trk_list_status" -eq 1 ] && grep -qv ': debug:' "$trk_list_log"; }; then
+            _err "cannot list filtered trk records"
+        fi
+    else
+        [ -z "$reported_operation" ] || _check_trkfile
+        _trk l >"$unresolved_raw" || _err "cannot list trk records"
+    fi
     awk -v OFS="$separator" -v sep="$separator" -v marker="$trk_issue_tag" -v program="$scriptname" \
+        -v level="$diagnostic_level" -v skipped="$skipped_local" \
         "$_normalization_awk"'
         function valid_ref(v){return v~/^([[:alpha:]][[:alnum:]_]*-[0-9]+|[0-9]+)$/}
         { day=$1;seconds=int(($2+0)*3600+0.5);issue="";notes="";count=0
@@ -380,7 +443,12 @@ _trk_entries_unresolved() {
             notes=notes==""?$f:notes " " $f
           }
           if(count==0)next
-          if(count!=1||!valid_ref(issue)||seconds<1){printf "%s: error: invalid Jira mapping: %s\n",program,$0>"/dev/stderr";bad++;next}
+          if(count!=1||!valid_ref(issue)||seconds<1){
+            printf "%s: %s: invalid Jira mapping: %s\n",program,level,$0>"/dev/stderr"
+            if (skipped == "") bad++
+            else print day >> skipped
+            next
+          }
           if(issue!~/^[0-9]+$/)issue=toupper(issue);notes=normalise(notes);gsub(sep," ",notes)
           print day,seconds,issue,notes
         }
@@ -390,12 +458,25 @@ _trk_entries_unresolved() {
 # Output: day seconds issue-id issue-key notes
 _resolve_trk_entries() {
     resolved_input=$1; resolved_output=$2; resolved_refs="$work_directory/issue-refs.txt"
-    [ -f "$issue_map_cache" ] || : >"$issue_map_cache"
-    awk -F"$separator" '{print $3}' "$resolved_input" | LC_ALL=C sort -u >"$resolved_refs"
-    while IFS= read -r resolved_ref; do [ -n "$resolved_ref" ] && _resolve_issue "$resolved_ref"; done <"$resolved_refs"
-    awk -F"$separator" -v OFS="$separator" -v map="$issue_map_cache" -v program="$scriptname" '
+    [ -f "$issue_map_cache" ] || : >>"$issue_map_cache" || _err "cannot initialise the Jira issue map"
+    awk -F"$separator" '!seen[$3]++ {print $3}' "$resolved_input" >"$resolved_refs" ||
+        _err "cannot select Jira issue references"
+    while IFS= read -r resolved_ref; do
+        if ! _resolve_issue "$resolved_ref"; then
+            [ -n "$reported_operation" ] || _err "$resolve_error"
+            _warn "$resolve_error"
+            discovery_errors=$((discovery_errors + 1))
+        fi
+    done <"$resolved_refs"
+    awk -F"$separator" -v OFS="$separator" -v map="$issue_map_cache" -v program="$scriptname" \
+        -v level="$diagnostic_level" -v skipped="$skipped_local" '
         BEGIN{while((getline line<map)>0){split(line,p,FS);id[p[1]]=p[3];key[p[1]]=p[2];id[p[2]]=p[3];key[p[2]]=p[2];id[p[3]]=p[3];key[p[3]]=p[2]}close(map)}
-        {if(!($3 in id)){printf "%s: error: unresolved Jira issue: %s\n",program,$3>"/dev/stderr";bad++;next}
+        {if(!($3 in id)){
+            printf "%s: %s: skipped record for unresolved Jira issue [%s]: %s\n",program,level,$3,$0>"/dev/stderr"
+            if (skipped == "") bad++
+            else print $1 >> skipped
+            next
+         }
          print $1,$2,id[$3],key[$3],$4}
         END{if(bad)exit 1}' "$resolved_input" >"$resolved_output" || _err "cannot resolve one or more Jira issues"
 }
@@ -421,8 +502,10 @@ _discover_worklog_issues() {
     discovery_query=$(_worklog_discovery_jql)
     _jira_search_issues "$discovery_query" "$discovery_json"
     jq -r --arg sep "$separator" '.issues[]|[(.id//""|tostring),(.key//""|tostring)]|join($sep)' \
-        "$discovery_json" | LC_ALL=C sort -t "$separator" -k1,1 -u >"$discovery_output" ||
+        "$discovery_json" >"$work_directory/worklog-issues-unsorted.data" ||
         _err "cannot normalise Jira worklog issue search"
+    LC_ALL=C sort -t "$separator" -k1,1 -u "$work_directory/worklog-issues-unsorted.data" >"$discovery_output" ||
+        _err "cannot sort Jira worklog issue search"
 }
 
 # Output: day seconds worklog-id issue-id issue-key author owned notes
@@ -430,7 +513,7 @@ _jira_worklogs_machine() {
     jira_worklogs_output=$1; [ -n "$jira_account_id" ] || _resolve_account
     jira_worklog_issues="$work_directory/worklog-issues.data"
     _discover_worklog_issues "$jira_worklog_issues"
-    : >"$jira_worklogs_output"
+    : >"$jira_worklogs_output" || _err "cannot initialise the Jira worklog file"
 
     worklog_started_after=
     worklog_started_before=
@@ -446,23 +529,54 @@ _jira_worklogs_machine() {
     fi
 
     while IFS="$separator" read -r worklog_issue_id worklog_issue_key; do
-        [ -n "$worklog_issue_id" ] || continue
-        _is_positive_integer "$worklog_issue_id" || _err "invalid issue id in Jira search response"
-        _valid_issue_ref "$worklog_issue_key" || _err "invalid issue key in Jira search response"
-        worklog_issue_encoded=$(_urlencode "$worklog_issue_key")
-        worklog_start_at=0
-        while :; do
-            worklog_url="$jira_base_url/rest/api/3/issue/$worklog_issue_encoded/worklog?startAt=$worklog_start_at&maxResults=1000"
-            [ -n "$worklog_started_after" ] && worklog_url="$worklog_url&startedAfter=$worklog_started_after"
-            [ -n "$worklog_started_before" ] && worklog_url="$worklog_url&startedBefore=$worklog_started_before"
-            _jira_get "$worklog_url" || _err "cannot read Jira worklogs for [$worklog_issue_key] ($http_status): $(_error_message)"
-            jq -e '.worklogs|arrays' "$response_body" >/dev/null || _err "unexpected Jira worklog response for [$worklog_issue_key]"
-            jq -r --arg sep "$separator" --arg marker "$worklog_marker" --arg author "$jira_account_id" \
+        issue_worklogs="$work_directory/issue-worklogs.data"
+        worklog_error="cannot save Jira worklogs for [$worklog_issue_key]"
+        if ! _is_positive_integer "$worklog_issue_id"; then
+            worklog_error="invalid id for Jira issue [$worklog_issue_key]"
+            if [ -z "$reported_operation" ] || ! _valid_issue_ref "$worklog_issue_key"; then
+                _err "$worklog_error"
+            fi
+            issue_scope=$worklog_issue_key
+        elif _read_issue_worklogs >"$issue_worklogs"; then
+            cat "$issue_worklogs" >>"$jira_worklogs_output" || _err "cannot save Jira worklogs"
+            continue
+        else
+            [ -n "$reported_operation" ] || _err "$worklog_error"
+            issue_scope=$worklog_issue_id
+        fi
+        _warn "$worklog_error"
+        printf '%s\n' "$issue_scope" >>"$skipped_issues" || _err "cannot record the skipped Jira issue"
+        discovery_errors=$((discovery_errors + 1))
+    done <"$jira_worklog_issues"
+}
+
+_read_issue_worklogs() {
+    worklog_error="cannot read Jira worklogs for [$worklog_issue_key]"
+    if ! _valid_issue_ref "$worklog_issue_key"; then
+        worklog_error="invalid key for Jira issue [$worklog_issue_id]"
+        return 1
+    fi
+    worklog_issue_encoded=$(_urlencode "$worklog_issue_key") || return 1
+    worklog_start_at=0
+    while :; do
+        worklog_url="$jira_base_url/rest/api/3/issue/$worklog_issue_encoded/worklog?startAt=$worklog_start_at&maxResults=1000"
+        [ -n "$worklog_started_after" ] && worklog_url="$worklog_url&startedAfter=$worklog_started_after"
+        [ -n "$worklog_started_before" ] && worklog_url="$worklog_url&startedBefore=$worklog_started_before"
+        if ! _jira_get "$worklog_url"; then
+            worklog_error="cannot read Jira worklogs for [$worklog_issue_key] ($http_status): $(_error_message)"
+            return 1
+        fi
+        worklog_error="unexpected Jira worklog response for [$worklog_issue_key]"
+        jq -e '.worklogs|arrays' "$response_body" >/dev/null || return 1
+        jq -r --arg sep "$separator" --arg marker "$worklog_marker" --arg author "$jira_account_id" \
                 --arg iid "$worklog_issue_id" --arg ikey "$worklog_issue_key" --arg from "$range_from" --arg to "$range_to" '
                 .worklogs[]
-                | select((.author.accountId//"") == $author)
-                | ((.started//"")[0:10]) as $day
-                | select(($from=="" or $day >= $from) and ($to=="" or $day <= $to))
+                | if type == "object" then . else {} end
+                | (try (.author.accountId | if type == "string" then . else "" end) catch "") as $account
+                | select($account == $author or $account == "")
+                | ((.started//""|tostring)[0:10]) as $day
+                | select(($day | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") | not) or
+                         (($from=="" or $day >= $from) and ($to=="" or $day <= $to)))
                 | (if (.comment|type)=="string" then .comment
                    elif (.comment|type)=="object" then ([.comment|..|objects|select(.type?=="text")|.text//empty]|join(""))
                    else "" end) as $d
@@ -470,29 +584,31 @@ _jira_worklogs_machine() {
                 | (if $owned then if $d==$marker then "" else $d[(($marker|length)+1):] end else $d end
                    |gsub("[\\t\\r\\n ]+";" ")|sub("^ ";"")|sub(" $";"")|gsub($sep;" ")) as $notes
                 | [$day,(.timeSpentSeconds//""|tostring),(.id//""|tostring),$iid,$ikey,
-                   (.author.accountId//""|tostring),($owned|tostring),$notes]|join($sep)' \
-                "$response_body" >>"$jira_worklogs_output" || _err "cannot normalise Jira worklogs for [$worklog_issue_key]"
-            worklog_page_count=$(jq '.worklogs|length' "$response_body")
-            worklog_total=$(jq -r '.total//0' "$response_body")
-            case $worklog_page_count:$worklog_total in :*|*:|*[!0-9:]*) _err "invalid Jira worklog pagination" ;; esac
-            worklog_next_at=$((worklog_start_at + worklog_page_count))
-            [ "$worklog_next_at" -ge "$worklog_total" ] && break
-            [ "$worklog_page_count" -gt 0 ] || _err "Jira worklog pagination made no progress"
-            worklog_start_at=$worklog_next_at
-        done
-    done <"$jira_worklog_issues"
+                   $account,($owned|tostring),$notes]|join($sep)' "$response_body" || return 1
+        worklog_error="invalid Jira worklog pagination for [$worklog_issue_key]"
+        worklog_page_count=$(jq '.worklogs|length' "$response_body") || return 1
+        worklog_total=$(jq -r '.total//0' "$response_body") || return 1
+        case $worklog_page_count:$worklog_total in :*|*:|*[!0-9:]*) return 1 ;; esac
+        worklog_next_at=$((worklog_start_at + worklog_page_count))
+        [ "$worklog_next_at" -ge "$worklog_total" ] && return 0
+        [ "$worklog_page_count" -gt 0 ] || return 1
+        worklog_start_at=$worklog_next_at
+    done
 }
 
 _jira_add_worklog() {
     add_day=$1; add_seconds=$2; add_issue=$3; add_notes=$4
     if [ -n "$add_notes" ]; then add_description="$worklog_marker $add_notes"; else add_description=$worklog_marker; fi
+    http_status=local
+    api_last_error="cannot calculate the start time"
     add_started=$(date -d "$add_day $start_time" '+%Y-%m-%dT%H:%M:%S.000%z') || return 1
     add_payload="$work_directory/jira-add.json"
+    api_last_error="cannot build the worklog payload"
     jq -n --argjson seconds "$add_seconds" --arg started "$add_started" --arg description "$add_description" '
         {timeSpentSeconds:$seconds,started:$started,
          comment:{type:"doc",version:1,content:[{type:"paragraph",content:[{type:"text",text:$description}]}]}}' \
-        >"$add_payload" || _err "cannot build Jira worklog payload"
-    add_issue_encoded=$(_urlencode "$add_issue")
+        >"$add_payload" || return 1
+    add_issue_encoded=$(_urlencode "$add_issue") || return 1
     _http_request Jira "$jira_curl_config" POST \
         "$jira_base_url/rest/api/3/issue/$add_issue_encoded/worklog?adjustEstimate=leave" "$add_payload" 0 && return
     api_last_error=$(_error_message); return 1
@@ -510,32 +626,83 @@ _jira_delete_worklog() {
 # Output: day seconds issue-id notes worklog-id issue-key owned
 _jira_entries_key_machine() {
     keyed_input=$1; keyed_output=$2
-    awk -F"$separator" -v OFS="$separator" -v program="$scriptname" '
+    awk -F"$separator" -v OFS="$separator" -v program="$scriptname" -v skipped="$skipped_remote" '
         function date(v){return v~/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/}
         function positive(v){return v~/^[0-9]+$/&&v+0>0}
-        {if(NF!=8||!date($1)||!positive($2)||!positive($3)||!positive($4)||$5==""||($7!="true"&&$7!="false")){
-            printf "%s: error: malformed Jira worklog: %s\n",program,$0>"/dev/stderr";bad++;next}
-         print $1,$2,$4,$8,$3,$5,$7}
-        END{if(bad)exit 1}' "$keyed_input" >"$keyed_output" || _err "cannot safely normalise Jira worklogs"
+        {
+            if(NF!=8||!date($1)||!positive($2)||!positive($3)||!positive($4)||$5==""||$6==""||($7!="true"&&$7!="false")){
+                printf "%s: warn: malformed Jira worklog: %s\n",program,$0>"/dev/stderr"
+                day = date($1) ? $1 : "*"
+                if (positive($4)) print day,$4 >> skipped
+                else print day >> skipped
+                next
+            }
+            print $1,$2,$4,$8,$3,$5,$7
+        }' "$keyed_input" >"$keyed_output" || _err "cannot safely normalise Jira worklogs"
+}
+
+_prepare_plan() {
+    skipped_local="$work_directory/skipped-local.txt"
+    skipped_remote="$work_directory/skipped-remote.txt"
+    skipped_issues="$work_directory/skipped-issues.txt"
+    : >"$skipped_local" && : >"$skipped_remote" && : >"$skipped_issues" ||
+        _err "cannot initialise the skipped record files"
+}
+
+_plan_has_errors() {
+    [ -s "$skipped_local" ] || [ -s "$skipped_remote" ] || [ "$discovery_errors" -gt 0 ]
+}
+
+# Missing local entries can make deletions unsafe. Missing remote entries can
+# also make additions duplicates. Limit deferrals to the identifiable scope.
+_filter_plan() {
+    deferred_count="$work_directory/deferred.count"
+    awk -F"$separator" -v local_skips="$skipped_local" -v remote_skips="$skipped_remote" \
+        -v deferred="$deferred_count" -v issue_skips="$skipped_issues" '
+        function load(path, keys,   line, status) {
+            while ((status = (getline line < path)) > 0) keys[line] = 1
+            close(path)
+            if (status < 0) exit 1
+        }
+        BEGIN { load(local_skips, local); load(remote_skips, remote); load(issue_skips, unavailable_issues) }
+        {
+            scope = $2 FS $4
+            destination = "*" FS $4
+            if ($1 != "=" && ("*" in remote || $2 in remote || scope in remote || destination in remote ||
+                              $4 in unavailable_issues || $5 in unavailable_issues) ||
+                $1 == "-" && ("*" in local || $2 in local || scope in local)) {
+                count++
+                next
+            }
+            print
+        }
+        END { print count + 0 > deferred }' "$1" >"$2" ||
+        _err "cannot filter changes affected by skipped records"
+    deferred_changes=$(cat "$deferred_count") || _err "cannot read the deferred change count"
+    [ "$deferred_changes" -eq 0 ] || _warn "$deferred_changes planned change(s) deferred due to incomplete data"
 }
 
 # --- plan and sync ---------------------------------------------------------
 
 # Plan: op day seconds issue-id issue-key worklog-id notes ownership
 _build_plan() {
-    plan_output=$1; _check_trkfile
+    plan_output=$1; _prepare_plan
     local_selected="$work_directory/local-selected.data"; local_scope="$work_directory/local-scope.data"
     _trk_entries_machine "$local_selected" "$filter_pattern"
-    if [ "$filter_selects_period" -eq 1 ]; then cp "$local_selected" "$local_scope"; else : >"$local_scope"; fi
+    if [ "$filter_selects_period" -eq 1 ]; then
+        cp "$local_selected" "$local_scope" || _err "cannot prepare trk records for comparison"
+    fi
     jira_raw="$work_directory/jira-worklogs-raw.data"; jira_keyed="$work_directory/jira-worklogs-keyed.data"
     _jira_worklogs_machine "$jira_raw"; _jira_entries_key_machine "$jira_raw" "$jira_keyed"
-    unmanaged_file="$work_directory/unmanaged.count"; : >"$unmanaged_file"
+    unmanaged_file="$work_directory/unmanaged.count"
+    : >"$unmanaged_file" || _err "cannot initialise the unmanaged worklog count"
     {
         awk -F"$separator" -v OFS="$separator" -v remote="$jira_keyed" '
             BEGIN{while((getline line<remote)>0){split(line,p,FS);available[p[1] FS p[2] FS p[3] FS p[4]]++}close(remote)}
             {k=$1 FS $2 FS $3 FS $5
              if(used[k]<available[k]){used[k]++;print "=",$1,$2,$3,$4,"-",$5,"-"}
-             else print "+",$1,$2,$3,$4,"-",$5,"-"}' "$local_selected"
+             else print "+",$1,$2,$3,$4,"-",$5,"-"}' "$local_selected" ||
+            _err "cannot compare trk records"
         if [ "$filter_selects_period" -eq 1 ]; then
             awk -F"$separator" -v OFS="$separator" -v local="$local_scope" -v unmanaged="$unmanaged_file" '
                 BEGIN{while((getline line<local)>0){split(line,p,FS);available[p[1] FS p[2] FS p[3] FS p[5]]++}close(local)}
@@ -543,47 +710,74 @@ _build_plan() {
                  if(used[k]<available[k]){used[k]++;next}
                  if($7!="true"){unowned++;next}
                  print "-",$1,$2,$3,$6,$5,$4,"managed"}
-                END{printf "%d\n",unowned+0>unmanaged}' "$jira_keyed"
+                END{printf "%d\n",unowned+0>unmanaged}' "$jira_keyed" ||
+                _err "cannot compare Jira worklogs"
         fi
-    } | LC_ALL=C sort -t "$separator" -k2,2 -k1,1 -k3,3 >"$plan_output"
-    unmanaged_count=$(cat "$unmanaged_file" 2>/dev/null || printf 0)
+    } >"$work_directory/unsorted-plan.data" || _err "cannot write the plan"
+    _filter_plan "$work_directory/unsorted-plan.data" "$work_directory/filtered-plan.data"
+    LC_ALL=C sort -t "$separator" -k2,2 -k1,1 -k3,3 "$work_directory/filtered-plan.data" >"$plan_output" ||
+        _err "cannot sort the plan"
+    unmanaged_count=0
+    if [ -s "$unmanaged_file" ]; then
+        unmanaged_count=$(cat "$unmanaged_file") || _err "cannot read the unmanaged worklog count"
+    fi
     [ "$unmanaged_count" -eq 0 ] || _info "left alone: $unmanaged_count unmatched unmanaged Jira worklog(s)"
     [ "$filter_selects_period" -eq 1 ] || _warn "grep filter: additions only; deletions skipped"
 }
 _print_plan() {
-    awk -F"$separator" '{symbol=$1=="="?"\342\234\223":$1;issue=$5!="-"?"+jid:"$5:"+jid:"$4
+    awk -F"$separator" -v selection="${2:-all}" '
+        (selection == "matched" && $1 != "=") || (selection == "pending" && $1 == "=") { next }
+        {symbol=$1=="="?"\342\234\223":$1;issue=$5!="-"?"+jid:"$5:"+jid:"$4
         line=sprintf("%s %s %.2f %s",symbol,$2,$3/3600,issue)
-        if($6!="-")line=line " wid:"$6;if($7!="")line=line " "$7;print line}' "$1"
+        if($6!="-")line=line " wid:"$6;if($7!="")line=line " "$7;print line}' "$1" ||
+        _err "cannot print the plan"
 }
 plan() {
     _parse_filter "$@"; _resolve_date_range; _api_setup; _resolve_account
     file="$work_directory/plan.data"; _build_plan "$file"
-    _info "plan:"; _print_plan "$file" | grep -e '^✓' || :; printf '\n'; _print_plan "$file" | grep -v -e '^✓' || :
+    _info "plan:"; _print_plan "$file" matched; printf '\n'; _print_plan "$file" pending
+    ! _plan_has_errors
 }
 sync() {
     _parse_filter "$@"; _resolve_date_range; _api_setup; _resolve_account
     file="$work_directory/plan.data"; _build_plan "$file"; pending="$work_directory/pending.data"
-    grep -v -e "^=$separator" "$file" >"$pending" || :
-    if [ ! -s "$pending" ]; then _info "nothing to sync"; return; fi
-    _print_plan "$pending"; printf '\n'; deletions=$(grep -c -e "^-$separator" "$pending" || :)
+    awk -F"$separator" '$1 != "="' "$file" >"$pending" ||
+        _err "cannot select pending changes"
+    if [ ! -s "$pending" ]; then _info "nothing to sync"; ! _plan_has_errors; return; fi
+    _print_plan "$pending"; printf '\n'
+    deletions=$(awk -F"$separator" '$1 == "-" { count++ } END { print count + 0 }' "$pending") ||
+        _err "cannot count pending deletions"
     if [ "$deletions" -gt 0 ]; then _confirm "$deletions managed Jira worklog(s) will be deleted, continue?" ||
         _err "deletion not authorised; rerun interactively or pass -y"; fi
-    _info "syncing additions..."; added=0; failed=0
+    failed_additions="$work_directory/failed-additions.data"
+    : >"$failed_additions" || _err "cannot initialise the failed addition file"
+    _info "syncing additions..."; added=0
     while IFS="$separator" read -r op day seconds issue_id issue_key worklog_id notes ownership; do
         [ "$op" = + ] || continue
         if _jira_add_worklog "$day" "$seconds" "$issue_key" "$notes"; then
             added=$((added+1)); _info "added: $day $(_format_seconds "$seconds") +jid:$issue_key $notes"
-        else failed=$((failed+1)); _warn "cannot add ($http_status): $day +jid:$issue_key - $api_last_error"; fi
+        else
+            sync_add_failed=$((sync_add_failed+1))
+            _warn "cannot add ($http_status): $day +jid:$issue_key - $api_last_error"
+            printf '%s%s%s\n' "$day" "$separator" "$issue_id" >>"$failed_additions" ||
+                _err "cannot record a failed addition"
+        fi
     done <"$pending"
-    if [ "$failed" -gt 0 ]; then _warn "$failed addition(s) failed; no deletion attempted"; _warn "rerun sync after checking: $logfile"; return 1; fi
-    _info "syncing deletions..."; deleted=0; delete_failed=0
+    _info "syncing deletions..."; deleted=0
     while IFS="$separator" read -r op day seconds issue_id issue_key worklog_id notes ownership; do
         [ "$op" = - ] || continue
-        if _jira_delete_worklog "$issue_key" "$worklog_id"; then deleted=$((deleted+1)); _info "deleted: wid:$worklog_id $day $(_format_seconds "$seconds") $notes"
-        else delete_failed=$((delete_failed+1)); _warn "cannot delete wid:$worklog_id ($http_status): $api_last_error"; fi
+        if grep -Fqx -e "$day$separator$issue_id" "$failed_additions"; then
+            deferred_changes=$((deferred_changes + 1))
+            _warn "deferred deletion of wid:$worklog_id after a failed addition for $day +jid:$issue_key"
+        elif [ "$?" -ne 1 ]; then
+            _err "cannot check failed additions"
+        elif _jira_delete_worklog "$issue_key" "$worklog_id"; then deleted=$((deleted+1)); _info "deleted: wid:$worklog_id $day $(_format_seconds "$seconds") $notes"
+        else sync_delete_failed=$((sync_delete_failed+1)); _warn "cannot delete wid:$worklog_id ($http_status): $api_last_error"; fi
     done <"$pending"
-    _info "sync complete: $added added, $deleted deleted, $delete_failed failed"
-    [ "$delete_failed" -eq 0 ] || { _warn "rerun sync after checking: $logfile"; return 1; }
+    sync_failed=$((sync_add_failed + sync_delete_failed))
+    _info "sync complete: $added added, $deleted deleted, $sync_failed failed"
+    [ "$sync_failed" -eq 0 ] || { _warn "rerun sync after checking: $logfile"; return 1; }
+    ! _plan_has_errors
 }
 
 # --- direct commands -------------------------------------------------------
@@ -609,7 +803,7 @@ add_worklog() {
     _trk_run _validate_hours "$hours" || _err "invalid hours: [$hours]"
     seconds=$(awk -v h="$hours" 'BEGIN{printf "%.0f\n",h*3600}'); _is_positive_integer "$seconds" || _err "hours must be greater than zero"
     issue=$(_normalize_issue_ref "$issue"); _valid_issue_ref "$issue" || _err "invalid Jira issue key or id: [$issue]"
-    _api_setup; _resolve_account; _resolve_issue "$issue"
+    _api_setup; _resolve_account; _resolve_issue "$issue" || _err "$resolve_error"
     issue_key=$(awk -F"$separator" -v i="$issue" '$1==i||$2==i||$3==i{print $2;exit}' "$issue_map_cache")
     _jira_add_worklog "$day" "$seconds" "$issue_key" "$notes" || _err "cannot add Jira worklog ($http_status): $api_last_error"
     _info "worklog added: $day $(_format_seconds "$seconds") +jid:$issue_key $notes"
@@ -643,8 +837,14 @@ doctor() {
 main() {
     [ "$#" -gt 0 ] || { usage; exit; }
     case $1 in h|help|-h|--help) helpmsg; exit ;; -v|--version) printf '%s %s\n' "$scriptname" "$version"; exit ;; esac
-    _check_dependencies; _check_trk_version; _validate_config; _setup_work_directory
     command_name=$1; shift
+    case $command_name in
+        p|plan) reported_operation=plan; diagnostic_level=warn ;;
+        s|sync) reported_operation=sync; diagnostic_level=warn ;;
+    esac
+    trap '_finish "$?"' 0
+    trap 'exit 130' HUP INT TERM
+    _check_dependencies; _check_trk_version; _validate_config; _setup_work_directory
     case $command_name in
         l|list) list_worklogs "$@" ;; j|issues) print_issues '' "$@" ;; jj) print_issues refresh "$@" ;;
         refresh) refresh_issues "$@" ;; a|add) add_worklog "$@" ;; d|delete) delete_worklog "$@" ;;
